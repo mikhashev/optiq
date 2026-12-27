@@ -17,6 +17,11 @@ if (GGML_CUDA)
     target_compile_features(optiq-engine PRIVATE cxx_std_17)
     # every host thread has its own default stream: workers driving one device overlap
     target_compile_options(optiq-engine PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:-O3> $<$<COMPILE_LANGUAGE:CUDA>:--resource-usage> "$<$<COMPILE_LANGUAGE:CUDA>:SHELL:--default-stream per-thread>")
+    # the kernel templates of grid.cu, factor.cu and objective.cu are instantiated in their own files and launched from others (run.cu);
+    # CUDA 13 makes the host stubs of __global__ templates static by default, so their launches would not link: keep the linkage of CUDA 12
+    if (CMAKE_CUDA_COMPILER_VERSION VERSION_GREATER_EQUAL 13.0)
+        target_compile_options(optiq-engine PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:-static-global-template-stub=false>)
+    endif()
     target_link_libraries(optiq-engine PUBLIC CUDA::cudart CUDA::cublas)
 
     # the stage driver (the code behind optiq_run_stage_buffered), one file per topic; driver/stage.cpp also holds the tool's main
