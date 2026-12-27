@@ -929,8 +929,8 @@ int llama_quantize(int argc, char ** argv) {
             fprintf(stderr, "%s: recipe: %s\n", __func__, err.c_str());
             return 1;
         }
+        // (keep is the type the tensor has, which the recipe names: it is given as such, else the stock rules would quantize a weight the recipe keeps)
         for (const recipe_entry & e : rc.tensors) {
-            if (e.method == "keep") { continue; }
             const ggml_type t = parse_ggml_type(e.type.c_str());
             if (t == GGML_TYPE_COUNT) {
                 fprintf(stderr, "%s: recipe: invalid type '%s' for %s\n", __func__, e.type.c_str(), e.name.c_str());

@@ -16,6 +16,7 @@ An architecture is one folder, `tools/optiq/arch/<name>/arch.cpp`, with one tabl
 | `inject_node` | node overwritten with the carried stream when the graph starts above layer 0 |
 | `moe_weights_node`, `shexp_gate_node` | selected-expert routing weights and shared expert gate (empty: ungated) |
 | `mid_nodes`, `attention_writers`, `feedforward_writers` | residual insertion points and eligible raw writer projections |
+| `router`, `router_norm` | the router that reads the stream after the attention writers and the norm in front of it (basenames; empty: none): `method: fit` of the recipe fits it ([README](../README.md#the-router-fit-and-co-fit)) |
 | `hc_weight_node` | HC scatter weights; paired residual bases and raw block outputs provide the folded correction |
 | `normalized_outputs` | direct RMSNorm consumers, row-group layouts, gate/V masks and epsilon |
 | `direct_inputs` | explicit inputs of dot products and grouped weights outside ordinary matmul capture |

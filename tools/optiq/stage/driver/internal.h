@@ -204,6 +204,7 @@ struct inputs {
     std::shared_ptr<const optiq_buffer<uint16_t>> Ad;   // A minus the same input on the vanilla stream, bf16 (null: no reference)
     std::shared_ptr<const optiq_buffer<uint8_t>> first;  // 1 on the first token of a sequence, never pulled (null: not known)
     std::shared_ptr<const optiq_buffer<uint16_t>> S;    // the distance of the stream where the tensor writes into it, [T][R] bf16 (null: none)
+    std::shared_ptr<const optiq_buffer<uint16_t>> U;    // the offset of the pull of the co-fit with the router (router.cpp), [T][R] bf16, added after the clip (null: none)
     std::vector<float> m2;
     int64_t T = 0;
     uint64_t id = 0;
@@ -238,6 +239,25 @@ bool run_split(const float * x, int64_t R, int n, const inputs & in, const start
 std::string quality_counts(int64_t rows, int64_t broken, int64_t start_broken = -1);
 std::string quality_metrics(double k2, double peak, double median);
 void report(const std::string & name, const char * what, const optiq_report & r, double median, int64_t rows, double secs);
+
+// router.cpp: the router that reads the stream after a writer (the matrix, with the norm weight and the gain of the writer folded in), the router fitted to its input
+// (method fit) and the offsets of the pull of the writer for what the fitted router leaves (the co-fit)
+std::string router_of_writer(const std::string & writer);
+bool is_router_tensor(const std::string & name);
+bool router_source_f32(const std::string & name);
+bool router_matrix(const std::string & writer, const optiq_dumps & D, int64_t R, std::vector<float> & Rt, int & Ne);
+bool router_metric(const std::vector<float> & Rt, int64_t R, int Ne, std::vector<float> & Minv);
+std::shared_ptr<const optiq_buffer<uint16_t>> router_offsets(const inputs & in, const wtensor & w, const uint8_t * blocks, int qt, const std::vector<float> & Rt, int Ne,
+                                                           const std::vector<float> & Minv, const std::shared_ptr<const optiq_buffer<uint16_t>> & S, int device,
+                                                           const optiq_buffer<float> * drift = nullptr, const optiq_buffer<float> * left = nullptr);
+struct router_fit_report {
+    double before = 0, after = 0;                 // the router-visible energy, as the fit weighs the tokens
+    double plain_before = 0, plain_after = 0;     // the same, every token alike
+    int64_t tokens = 0, flips_before = 0, flips_after = 0;    // the tokens, and those whose top-K set of experts is not the vanilla one, as the router is and fitted
+    int top = 0;                                  // K (0: not counted)
+};
+bool router_fit(const wtensor & w, const inputs & in, int n, int K, int device, optiq_buffer<float> & dW, router_fit_report & rep,
+                optiq_buffer<float> * drift = nullptr, optiq_buffer<float> * left = nullptr);
 
 // the stages
 int run_plain_stage(const std::vector<std::string> & bases, const std::string & L, const std::vector<int> & devs, optiq_dumps & D, sink & out);

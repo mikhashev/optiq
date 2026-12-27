@@ -8,7 +8,7 @@ See the repository LICENSING.md for mathematical and third-party material.
 
 `tools/optiq/stage/engine/*.cu`, driven by `driver/*.cpp` (the stage driver: weights, dumps, prefetch, starts, slices and the plain, group and gated-delta-product stages). `engine/common.cuh` lists what each file holds: `run.cu` (one engine
 call), `group.cu` (output groups), `memory.cu` (device pool, cuBLAS), the kernels by topic (`descent.cu`, `grid.cu`, `tail.cu`, `objective.cu`,
-`pull.cu`, `taps.cu`, `curvature.cu`, `util.cu`) and `kernels.cuh` (the declarations of the kernels that are launched from another file).
+`pull.cu`, `taps.cu`, `curvature.cu`, `router.cu` (the router that follows a writer: its fit on the device, with the logits of its input, the Gram matrix of it and its factor, and the offsets of the pull of the writer), `util.cu`) and `kernels.cuh` (the declarations of the kernels that are launched from another file).
 
 <!-- BEGIN mathematical exposition (OptiQ-RG-1.0, Section 3, copyright 2026 Ivan K). -->
 

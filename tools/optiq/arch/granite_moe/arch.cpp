@@ -15,4 +15,5 @@ static const optiq_arch optiq_arch_granite_moe = {
         { { "ffn_down_exps", "ffn_down_shexp" }, true },
     },
     false, { "ffn_inp" }, "", {}, false, {}, { "attn_output" }, { "ffn_down" }, {}, true,
+    false, {}, "", {}, "ffn_gate_inp", "ffn_norm",
 };

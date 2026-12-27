@@ -165,6 +165,7 @@ static int run_rows_fitting(const optiq_slice & sl, uint8_t * blocks, size_t rb,
     optiq_factor factor_b{};                          // (the rows of the sibling of a pair follow the rows of the slice)
     if (sl.factor) { factor_b = *sl.factor; if (factor_b.sib) factor_b.sib += (size_t) r0 * sl.n; b.factor = &factor_b; }
     if (sl.S) b.S = sl.S + r0;
+    if (sl.U) b.U = sl.U + r0;
     if (sl.pull_groups) b.pull_groups = sl.pull_groups + r0 / unit;
     if (sl.row_dmax) b.row_dmax = sl.row_dmax + r0;
     if (sl.t) b.t = sl.t + r0;                        // (the bound t_r of every row)
@@ -186,6 +187,7 @@ bool run_slice(const float * x, int64_t R, int n, const inputs & in, const start
     sl.x = x; sl.nrow = R; sl.n = n; sl.A = in.A ? in.A->data() : nullptr; sl.A16 = in.A16 ? in.A16->data() : nullptr;
     sl.Ad = in.Ad ? in.Ad->data() : nullptr; sl.first = in.first ? in.first->data() : nullptr; sl.T = in.T;
     sl.S = in.S ? in.S->data() : nullptr; sl.S_ld = R;
+    sl.U = in.U ? in.U->data() : nullptr;
     sl.pull_head = in.pull_head; sl.pull_rms_eps = in.pull_rms_eps;
     sl.pull_groups = in.pull_groups.empty() ? nullptr : in.pull_groups.data();
     sl.starts = starts; sl.n_starts = (is_iquant(qt) || st.mse() == st.plain) ? 1 : 2; sl.device = device; sl.share_id = in.id; sl.type = oq_type_of(qt);
@@ -223,6 +225,7 @@ bool run_split(const float * x, int64_t R, int n, const inputs & in, const start
         sl.Ad = in.Ad ? in.Ad->data() : nullptr;
         sl.first = in.first ? in.first->data() : nullptr; sl.T = in.T;
         sl.S = in.S ? in.S->data() + r0 : nullptr; sl.S_ld = R;
+        sl.U = in.U ? in.U->data() + r0 : nullptr;
         sl.pull_head = in.pull_head; sl.pull_rms_eps = in.pull_rms_eps;
         sl.pull_groups = in.pull_groups.empty() ? nullptr : in.pull_groups.data() + r0 / unit;
         sl.starts = starts; sl.n_starts = (is_iquant(qt) || st.mse() == st.plain) ? 1 : 2; sl.device = devs[d]; sl.type = oq_type_of(qt);

@@ -134,6 +134,17 @@ __global__ void k_add_drift(float * D, const uint16_t * S, int64_t T, int64_t rc
     }
 }
 
+// D[row][t0 + t] += U[t][row] for a tile of tokens, U the offset of the co-fit with a router (the same layout as the drift above), except on the first token of a sequence (first
+// [T], never pulled) and on a token the tail left beyond its bound (mask [rc][T]): those leave the pull whole, with the offset
+__global__ void k_add_offset(float * D, const uint16_t * U, int64_t T, int64_t rc, int64_t t0, int64_t tt, const uint8_t * mask, const uint8_t * first) {
+    const int64_t total = rc * tt;
+    for (int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x; i < total; i += (int64_t) gridDim.x * blockDim.x) {
+        const int64_t row = i / tt, t = i % tt;
+        if ((first && first[t0 + t]) || (mask && mask[row * T + t0 + t])) continue;
+        D[row * T + t0 + t] += __uint_as_float((uint32_t) U[t * rc + row] << 16);
+    }
+}
+
 // BEGIN mathematical exposition (OptiQ-RG-1.0, Section 3, copyright 2026 Ivan K).
 // The pull to the vanilla output enters the energy of a row and not its tail. With u the part of the output error that the upstream put on the
 // tokens (c W Ad') and D the error of the tensor itself, the energy of the whole is  mean (D + u)^2 = mean D^2 + 2 e . v + mean u^2,  v = the linear

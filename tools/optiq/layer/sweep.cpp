@@ -835,6 +835,9 @@ int layer_main(int argc, char ** argv) {
         // the vanilla capture of the folded writer at stage writer_v_stage, taken in the vanilla decode of the stage before it
         optiq_dumps writer_v;
         size_t writer_v_stage = SIZE_MAX;
+        g_expert_used = (int) hp.n_expert_used(L);        // the experts of a token of this layer, for the fit of its router
+        optiq_cofit_clear();
+        size_t again_stage = SIZE_MAX;                     // the stage that runs once more (below): its second run is a part of the same stage of the layer
         for (size_t si = 0; !carried_only && si < A->stages.size(); ++si) {
             const optiq_stage & sd = A->stages[si];
             const int stage = (int) si + 1;
@@ -843,6 +846,8 @@ int layer_main(int argc, char ** argv) {
             const int kind = writer_kind(L, si, present, coadapt);
             if (coadapt && !kind) continue;
             C.stage = stage;
+            bool redo = false;                                // the stage searched a writer again (the co-fit with a router): it is run once more
+            const bool again = std::exchange(again_stage, SIZE_MAX) == si;
             std::atomic<int> stage_phase{0};
             optiq_progress stage_progress(optiq_log::scope(L, stage), present.front(), 3, false, "", 0, [&] {
                 const char * phases[] = {"capture", "search", "install", "complete"};
@@ -1156,8 +1161,15 @@ int layer_main(int argc, char ** argv) {
             stage_phase = 2;
             stage_progress.set(2); // search complete; install the quantized rows
             bool rebuild_graph = false;
-            for (const auto & w : present) {
-                const std::string name = C.prefix + w + ".weight";
+            // the tensors of the stage, and the writer that it searched again for the router (rows of its own in `q`): only that one, no other name of the output is installed
+            std::vector<std::string> installed;
+            for (const auto & w : present) installed.push_back(C.prefix + w + ".weight");
+            const std::string rewritten = optiq_cofit_redo();
+            if (!rewritten.empty() && q.count(rewritten) && tmap.count(rewritten) && std::find(installed.begin(), installed.end(), rewritten) == installed.end()) {
+                installed.push_back(rewritten);
+                redo = true;
+            }
+            for (const auto & name : installed) {
                 const auto it = q.find(name);
                 if (it != q.end()) {
                     const ggml_type tq = (ggml_type) optiq_type_of(name);
@@ -1167,7 +1179,9 @@ int layer_main(int argc, char ** argv) {
                         layer_q[name] = { tq, it->second };
                     }
                     rebuild_graph = set_quant(tmap[name], tq, it->second) || rebuild_graph;
-                    done_tensors.push_back({ name, ggml_type_name(tq), "optiq" });
+                    const recipe_entry entry = { name, ggml_type_name(tq), tq == GGML_TYPE_F32 ? "fit" : "optiq" };
+                    const auto done = std::find_if(done_tensors.begin(), done_tensors.end(), [&](const recipe_entry & e) { return e.name == name; });
+                    if (done == done_tensors.end()) done_tensors.push_back(entry); else *done = entry;
                 }
             }
             if (free_contexts) {
@@ -1194,8 +1208,9 @@ int layer_main(int argc, char ** argv) {
             {
                 const double took = std::chrono::duration<double>(t2 - t0).count();
                 cur_elapsed += took;
-                if (stage_count[si]) cur_normal += stage_sum[si] / stage_count[si]; else cur_normal_known = false;
-                if (!ple_layer) { stage_sum[si] += took; ++stage_count[si]; }
+                // (the second run of a stage adds its time to the first: the mean of the stage is what it takes in a layer)
+                if (!again) { if (stage_count[si]) cur_normal += stage_sum[si] / stage_count[si]; else cur_normal_known = false; }
+                if (!ple_layer) { stage_sum[si] += took; if (!again) ++stage_count[si]; }
                 ++stages_done;
             }
             stage_phase = 3;
@@ -1208,6 +1223,7 @@ int layer_main(int argc, char ** argv) {
                     optiq_duration(std::chrono::duration<double>(std::chrono::steady_clock::now() - run_start).count()).c_str(),
                     optiq_duration(known ? remaining : -1, true).c_str(), int(std::to_string(to - from + 1).size()), L - from + 1, to - from + 1,
                     int(std::to_string(stages_total).size()), stages_done, stages_total);
+            if (redo) { again_stage = si; --si; --stages_done; }       // the router is captured again on the writer found now, and fitted to it
         }
         if (in_core && L == loop_end - 1 && use_ref && quantize && !coadapt) {
             coadapt=true; L=loop_start-1; continue;

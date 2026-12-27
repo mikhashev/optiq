@@ -9,7 +9,7 @@ if (GGML_CUDA)
     # the engine is one library of several translation units (engine/common.cuh says which file holds what)
     add_library(optiq-engine STATIC
         engine/run.cu engine/group.cu engine/memory.cu
-        engine/descent.cu engine/grid.cu engine/tail.cu engine/objective.cu engine/pull.cu engine/taps.cu engine/factor.cu engine/curvature.cu engine/util.cu
+        engine/descent.cu engine/grid.cu engine/tail.cu engine/objective.cu engine/pull.cu engine/taps.cu engine/factor.cu engine/curvature.cu engine/router.cu engine/util.cu
         format/optiq-iqtables.cpp)
     set_target_properties(optiq-engine PROPERTIES CUDA_ARCHITECTURES "${CMAKE_CUDA_ARCHITECTURES}" POSITION_INDEPENDENT_CODE ON)
     target_include_directories(optiq-engine PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
@@ -22,7 +22,7 @@ if (GGML_CUDA)
     # the stage driver (the code behind optiq_run_stage_buffered), one file per topic; driver/stage.cpp also holds the tool's main
     set(OPTIQ_DRIVER_SOURCES
         driver/config.cpp driver/weights.cpp driver/dumps.cpp driver/prefetch.cpp driver/drift.cpp driver/quantize.cpp
-        driver/slice.cpp driver/plain.cpp driver/group.cpp driver/gdp.cpp driver/stage.cpp)
+        driver/slice.cpp driver/router.cpp driver/plain.cpp driver/group.cpp driver/gdp.cpp driver/stage.cpp)
 
     set(TARGET optiq-stage)
     add_executable(${TARGET} ${OPTIQ_DRIVER_SOURCES} ../arch/registry.cpp)
@@ -108,12 +108,18 @@ if (GGML_CUDA)
     target_include_directories(optiq-matrix-bank-test PRIVATE ${CMAKE_SOURCE_DIR}/ggml/src)
     target_compile_features(optiq-matrix-bank-test PRIVATE cxx_std_17)
     target_link_libraries(optiq-matrix-bank-test PRIVATE optiq-engine llama-common ggml ggml-base Threads::Threads)
+
+    add_executable(optiq-router-test EXCLUDE_FROM_ALL ../tests/router-test.cpp ${OPTIQ_DRIVER_SOURCES} ../arch/registry.cpp)
+    target_compile_definitions(optiq-router-test PRIVATE OPTIQ_STAGE_NO_MAIN)
+    target_include_directories(optiq-router-test PRIVATE ${CMAKE_SOURCE_DIR}/ggml/src)
+    target_compile_features(optiq-router-test PRIVATE cxx_std_17)
+    target_link_libraries(optiq-router-test PRIVATE optiq-engine llama-common ggml ggml-base Threads::Threads)
 endif()
 
 set(OPTIQ_TEST_TARGETS optiq-reference-test optiq-drift-test optiq-conv-fold-test optiq-capture-layout-test
     optiq-storage-test optiq-copy-test optiq-fmt-test optiq-hc-graph-test optiq-gdp-gamma-test optiq-tap-stack-test optiq-env-test)
 if (GGML_CUDA)
-    list(APPEND OPTIQ_TEST_TARGETS optiq-engine-test optiq-engine-tap-test optiq-engine-factor-test optiq-capture-test optiq-matrix-bank-test)
+    list(APPEND OPTIQ_TEST_TARGETS optiq-engine-test optiq-engine-tap-test optiq-engine-factor-test optiq-capture-test optiq-matrix-bank-test optiq-router-test)
 endif()
 add_custom_target(optiq-tests DEPENDS ${OPTIQ_TEST_TARGETS})
 
@@ -128,5 +134,6 @@ if (LLAMA_OPTIQ_TESTS)
         add_test(NAME optiq-engine-factor COMMAND optiq-engine-factor-test)
         add_test(NAME optiq-capture COMMAND optiq-capture-test)
         add_test(NAME optiq-matrix-bank COMMAND optiq-matrix-bank-test)
+        add_test(NAME optiq-router COMMAND optiq-router-test)
     endif()
 endif()

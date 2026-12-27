@@ -15,7 +15,8 @@
 //         type: q6_K
 //
 // `type` is a ggml type name (q2_K .. q6_K, q8_0, iq3_xxs, mxfp4, tq1_0, tq2_0, ...); `method` is optiq (the OptiQ search; the K, legacy, IQ, MXFP4 and ternary
-// types), plain (ggml quantization, with the imatrix if there is one) or keep (the tensor stays as it is). Without a method a type the search does is optiq and
+// types), plain (ggml quantization, with the imatrix if there is one), keep (the tensor stays as it is) or fit (type f32, the router of a mixture of experts fitted to the input
+// it reads, README: the router, fit and co-fit; optiq-layer only: llama-quantize takes its rows as they are). Without a method a type the search does is optiq and
 // any other type plain. Only this subset of YAML is read: `key: value` lines at the top, a list under `tensors:` whose items
 // are flow maps `{a: b, c: d}` or block maps, `#` comments. The file llama-quantize writes with --recipe-out is in this form.
 

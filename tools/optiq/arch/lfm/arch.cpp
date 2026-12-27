@@ -12,7 +12,7 @@ static const optiq_arch optiq_arch_lfm = {
     "ffn_moe_weighted",
     "",
     {
-        { { "shortconv.in_proj", "attn_q", "attn_k", "attn_v", "attn_gate" } },
+        { { "shortconv.in_proj", "attn_q", "attn_k", "attn_v", "attn_qkv", "attn_gate" } },     // (attn_qkv: the fused projection of the decision-head blocks of lfm2)
         { { "shortconv.out_proj", "attn_output" } },
         { { "ffn_gate_inp" } },
         { { "ffn_gate", "ffn_up", "ffn_gate_exps", "ffn_up_exps", "ffn_gate_up_exps" } },

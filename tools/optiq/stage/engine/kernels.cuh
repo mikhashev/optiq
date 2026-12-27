@@ -141,6 +141,7 @@ __global__ void k_pull_ray_masked(const float * Q, float * U, const float * tail
 __global__ void k_pull_ray_stats(float * U, int64_t count, int64_t first, const float * coeff, double * sum);
 __global__ void k_pull_clip(float * U, int64_t T, const float * tvec, int64_t row0, const uint8_t * mask, const uint8_t * first, unsigned long long * count);
 __global__ void k_add_drift(float * D, const uint16_t * S, int64_t T, int64_t rc, int64_t t0, int64_t tt);
+__global__ void k_add_offset(float * D, const uint16_t * U, int64_t T, int64_t rc, int64_t t0, int64_t tt, const uint8_t * mask, const uint8_t * first);
 __global__ void k_pull_k2(const float * E, int n, const float * V, const int * rowmap, int64_t row0, const double * u2, int64_t TO, robj * out);
 
 // ---- factor.cu

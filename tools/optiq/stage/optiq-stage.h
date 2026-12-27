@@ -202,6 +202,13 @@ extern std::vector<std::string> g_models;
 // tokens of a sequence of the calibration: the dumps hold the sequences one after another, and the first token of each is never pulled to the vanilla
 // output (0: unknown, the pull has no such guard)
 extern int g_seq_len;
+// the experts a token of the layer in hand uses (0: not a mixture of experts): the top-k of its router; the sweep sets it at the start of every layer
+extern int g_expert_used;
+// the name of the writer that the last stage searched again for the router that follows it (method fit on the router), once; "": none. The rows of that writer are in the output
+// of the stage and the sweep installs them, and runs the stage of the router once more on them
+std::string optiq_cofit_redo();
+// drops the writer kept for a router that has not taken it: the sweep calls it at the start of a layer
+void optiq_cofit_clear();
 // the attention-residual block size of the model (0: none): a layer at a multiple of it starts a block and has no attention base
 extern int g_block_size;
 // the device the stage runs on (the fold of a writer behind a convolution runs there)

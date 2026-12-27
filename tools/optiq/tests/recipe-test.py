@@ -100,6 +100,26 @@ def cpp_case(gguf, quantize, tmp):
             sys.stderr.write(run.stdout + run.stderr)
             run.check_returncode()
         errors += check(f"C++ {kind}", yaml.safe_load(recipe.read_text(encoding="utf-8")), target)
+    # the router with method fit (optiq-layer fits it, llama-quantize takes the float rows): a recipe that has it is read, and the router stays float
+    fit = tmp / "fit.yaml"
+    again = tmp / "fit-out.yaml"
+    fit.write_text("version: 1\ndefault_type: q4_K\ntensors:\n  - {name: blk.0.ffn_gate_inp.weight, type: f32, method: fit}\n", encoding="utf-8")
+    cmd = [str(quantize), "--dry-run", "--recipe", str(fit), "--recipe-out", str(again), str(path), "MXFP4_MOE"]
+    run = subprocess.run(cmd, capture_output=True, text=True)
+    if run.returncode:
+        sys.stderr.write(run.stdout + run.stderr)
+        run.check_returncode()
+    errors += check("C++ fit", yaml.safe_load(again.read_text(encoding="utf-8")), {"blk.0.ffn_gate_inp.weight": ("F32", "keep")})
+    # a weight the recipe keeps stays as it is: the stock rules of the type would make blk.0.attn_output q8_0 here
+    kept = tmp / "keep.yaml"
+    kept_out = tmp / "keep-out.yaml"
+    kept.write_text("version: 1\ndefault_type: q4_K\ntensors:\n  - {name: blk.0.attn_output.weight, type: bf16, method: keep}\n", encoding="utf-8")
+    cmd = [str(quantize), "--dry-run", "--recipe", str(kept), "--recipe-out", str(kept_out), str(path), "MXFP4_MOE"]
+    run = subprocess.run(cmd, capture_output=True, text=True)
+    if run.returncode:
+        sys.stderr.write(run.stdout + run.stderr)
+        run.check_returncode()
+    errors += check("C++ keep", yaml.safe_load(kept_out.read_text(encoding="utf-8")), {"blk.0.attn_output.weight": ("BF16", "keep")})
     return errors
 
 

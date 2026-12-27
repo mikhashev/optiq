@@ -31,6 +31,8 @@ See the repository LICENSING.md for mathematical and third-party material.
    needs and ggml aborts the rest of the graph with `GGML_STATUS_ABORTED`, which the driver accepts as an intentional stop. Weights fed by the same graph node (gate and up of an expert) share one dump. The dumps
    and the carried streams share the RAM budget ([Memory and transfers](engine.md#memory-and-transfers)). Noncontiguous, typed and batched
    matrix-bank inputs are packed into token-major/group-minor rows, preserving routing and sequence positions.
+   A router with `method: fit` makes its stage run twice: the first time it fits the router and searches the attention writer again for what the fitted router leaves, the second
+   time, on the writer swapped into the model, it fits the router once more ([README](../README.md#the-router-fit-and-co-fit)).
 5. **Quantize and swap.** The engine returns raw ggml rows. They are written into the loaded model's tensors, and the
    next stage and layer see them. Rows are also written to `--ol-out/<tensor>.q`. For K-quants, `--ol-imatrix`
    can supply the importance-weighted start using per-tensor or per-expert calibration statistics. Where those

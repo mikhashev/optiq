@@ -125,7 +125,7 @@ static int engine_run_once(const optiq_slice * sl, void * blocks, optiq_report *
     }
     // the factor of the rows after the activation, made here from the pre-activations (a table of the caller is the rowc of the taps)
     const optiq_factor * fac = sl->factor;
-    if (fac && (taps || sl->S || sl->pull_head > 0 || fac->act <= OQ_ACT_NONE || fac->act > OQ_ACT_GELU_ERF ||
+    if (fac && (taps || sl->S || sl->U || sl->pull_head > 0 || fac->act <= OQ_ACT_NONE || fac->act > OQ_ACT_GELU_ERF ||
                 fac->role < OQ_ROLE_ALONE || fac->role > OQ_ROLE_UP || (fac->role != OQ_ROLE_ALONE && !fac->sib))) return -2;
     const bool has_pair = fac && fac->role != OQ_ROLE_ALONE;
     const int tap_pairs = !taps ? 1 : tap_mode == 0 ? optiq_tap_stack::pair_count(taps->K) : taps->K;      // the matrices of the stack
@@ -158,8 +158,9 @@ static int engine_run_once(const optiq_slice * sl, void * blocks, optiq_report *
     const bool has_delta = sl->Ad != nullptr;
     if (has_delta && grp) return -2;
     if ((sl->pull_groups && sl->pull_head <= 0) || sl->pull_head < 0 || (sl->pull_head > 0 &&
-        (R % sl->pull_head || !has_delta || grp || sl->S || !(sl->pull_rms_eps >= 0) || !std::isfinite(sl->pull_rms_eps)))) return -2;
-    if (taps && (!taps->w || taps->K < 1 || taps->K > OQ_TAP_MAX || has_delta || sl->S || sl->first)) return -2;
+        (R % sl->pull_head || !has_delta || grp || sl->S || sl->U || !(sl->pull_rms_eps >= 0) || !std::isfinite(sl->pull_rms_eps)))) return -2;
+    if (taps && (!taps->w || taps->K < 1 || taps->K > OQ_TAP_MAX || has_delta || sl->S || sl->U || sl->first)) return -2;
+    if (sl->U && (grp || !has_delta)) return -2;
     // the pull of a group (its linear term and constant from the stage) is made without taps, and it is the only pull of the slice
     if (sl->pull_v && (!grp || !sl->pull_c || taps || sl->S)) return -2;
     const bool repair = sl->repair_tail;
@@ -631,12 +632,12 @@ static int engine_run_once(const optiq_slice * sl, void * blocks, optiq_report *
             })) return -1;
         }
         CK(cudaGetLastError());
-    } else if (has_delta || sl->S) {
+    } else if (has_delta || sl->S || sl->U) {
         // what the pull to the vanilla output needs (build_pull fills it: the linear term of kappa2, the sum of squares of the pull, the mask of the
         // tokens that are not pulled, and the counts for the log); dAc_own stays for it, the scaled copy of A that the weighted GEMMs read
         DA(dV, nel * 4); DA(dU2, (size_t) R * 8); DA(dCount, 4 * sizeof(unsigned long long));
         if (!sl->pull_head) DA(dMask, (size_t) RC * T);
-        if (sl->S) DA(dS, size_t(16) << 20);             // one tile of the distance of the stream, read from the host as the rows of a chunk need it
+        if (sl->S || sl->U) DA(dS, size_t(16) << 20);    // one tile of the distance of the stream, read from the host as the rows of a chunk need it
         // the distance is read again for every chunk of rows, twice a call, as strided rows: from pinned pages the DMA engine
         // reads it directly (from pageable ones the driver stages every piece); a range another slice holds stays as it is
         const size_t s_bytes = sl->S ? (size_t(T - 1) * sl->S_ld + R) * 2 : 0;
@@ -769,7 +770,7 @@ static int engine_run_once(const optiq_slice * sl, void * blocks, optiq_report *
     // Both are the bound the search already has: no constant. The error of the state in dE is the one the second rule looks at
     // END mathematical exposition.
     auto build_pull = [&](bool after_tail) -> int {
-        if (!has_delta && !sl->S) return 0;
+        if (!has_delta && !sl->S && !sl->U) return 0;
         const float a = 1.0f / (float) TO;
         CK(cudaMemset(dCount, 0, 4 * sizeof(unsigned long long)));
         if (sl->pull_head > 0) {
@@ -786,15 +787,20 @@ static int engine_run_once(const optiq_slice * sl, void * blocks, optiq_report *
             if (has_delta && add_offset(r0, rc, dD)) return -1;
             if (dRowc) k_row_factor<<<nblk(rc * T), 256>>>(dD, T, T, rc, dRowc, T, nullptr, r0, 0);       // (the drift reaches the output through the activation too)
             if (dc) k_finish<<<nblk(rc * T), 256>>>(dD, T, rc, dc, nullptr, nullptr, 0, nullptr, 0);
-            if (dS) {
+            // the distance of the stream (S), then the clip; then the offset of the co-fit (U), which the clip does not take (and which is not on the tokens the clip leaves out)
+            auto add_tiles = [&](const uint16_t * src, bool offset) -> int {
                 const int64_t tt_max = std::max<int64_t>(1, std::min<int64_t>(T, (size_t(16) << 20) / ((size_t) rc * 2)));
                 for (int64_t t0 = 0; t0 < T; t0 += tt_max) {
                     const int64_t tt = std::min(tt_max, T - t0);
-                    CK(cudaMemcpy2D(dS, (size_t) rc * 2, sl->S + t0 * sl->S_ld + r0, (size_t) sl->S_ld * 2, (size_t) rc * 2, (size_t) tt, cudaMemcpyHostToDevice));
-                    k_add_drift<<<nblk(rc * tt), 256>>>(dD, dS, T, rc, t0, tt);
+                    CK(cudaMemcpy2D(dS, (size_t) rc * 2, src + t0 * sl->S_ld + r0, (size_t) sl->S_ld * 2, (size_t) rc * 2, (size_t) tt, cudaMemcpyHostToDevice));
+                    if (offset) k_add_offset<<<nblk(rc * tt), 256>>>(dD, dS, T, rc, t0, tt, mask, dFirst);
+                    else k_add_drift<<<nblk(rc * tt), 256>>>(dD, dS, T, rc, t0, tt);
                 }
-            }
+                return 0;
+            };
+            if (sl->S && add_tiles(sl->S, false)) return -1;
             k_pull_clip<<<(unsigned) rc, 256>>>(dD, T, dt, r0, mask, dFirst, dCount);
+            if (sl->U && add_tiles(sl->U, true)) return -1;
             k_row_sumsq<256><<<(unsigned) rc, 256>>>(dD, T, dU2 + r0);
             // v = (c A)' (kappa u) / TO: the error of the row meets the pull through the same factor (D = c kappa A e)
             if (dRowc) k_row_factor<<<nblk(rc * T), 256>>>(dD, T, T, rc, dRowc, T, nullptr, r0, 0);
@@ -1262,7 +1268,7 @@ static int engine_run_once(const optiq_slice * sl, void * blocks, optiq_report *
     auto t_p2 = clk();
 
     // The tail has been searched: the tokens it left beyond its bound leave the pull too, and the energy of every row is taken again with it
-    if (has_delta || sl->S) {
+    if (has_delta || sl->S || sl->U) {
         if (load_best()) return -1;
         k_err<<<nblk((int64_t) nel), 256>>>(dX, n, F, (int64_t) nel, cur, dE);
         if (build_pull(true)) return -1;

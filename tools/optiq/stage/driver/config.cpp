@@ -7,6 +7,7 @@
 
 std::vector<std::string> g_models;
 int g_seq_len = 0;
+int g_expert_used = 0;
 int g_block_size = 0;
 int g_device = 0;
 

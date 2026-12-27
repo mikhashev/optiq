@@ -89,9 +89,17 @@ int parse_options(int argc, char ** argv, options & o) {
                 return 1;
             }
             const std::string method = e.method.empty() ? (is_k(t) ? "optiq" : "plain") : e.method;
-            if (method != "optiq" && method != "plain" && method != "keep" && method != "rows") {
-                fprintf(stderr, "recipe: unknown method '%s' for %s (optiq, plain, keep or rows)\n", method.c_str(), e.name.c_str());
+            if (method != "optiq" && method != "plain" && method != "keep" && method != "rows" && method != "fit") {
+                fprintf(stderr, "recipe: unknown method '%s' for %s (optiq, plain, keep, rows or fit)\n", method.c_str(), e.name.c_str());
                 return 1;
+            }
+            if (method == "fit") {            // the router of the architecture refitted to the input it reads (the rows stay float)
+                if (t != GGML_TYPE_F32) {
+                    fprintf(stderr, "recipe: %s is method fit: its type is f32\n", e.name.c_str());
+                    return 1;
+                }
+                recipe_types[e.name] = t;
+                continue;
             }
             if (method == "rows") {
                 if (!is_k(t) || load_rows.empty()) {

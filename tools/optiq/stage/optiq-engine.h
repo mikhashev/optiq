@@ -115,6 +115,8 @@ typedef struct {
                               // the first nrow channels are the rows of the slice. The tensor is pulled also to take it back: the pull of a row is
                               // c W Ad' + S, and the energy of D + pull is the distance of the stream after the block
     int64_t       S_ld;
+    const uint16_t * U;       // [T][S_ld] bf16 or NULL: an offset of the pull that is added after the pull is clipped at t (the offset of the co-fit with a router is asked on
+                              // purpose at the tokens where the reader leaves most, and a weight taking it back is not what the clip is for); like S, not with a group, taps or a ray pull
     int           pull_head; // >0: normalized group width (attention head or full output); slices contain complete groups
     const uint8_t * pull_groups; // [nrow/pull_head] or NULL: flags for normalized groups (gates/V may be unnormalized)
     float         pull_rms_eps; // small-reference-norm fallback threshold; J's bound uses the vanilla signal, not the projected ray
@@ -178,6 +180,22 @@ int64_t optiq_group_row_capacity(int device, int64_t tokens, int64_t rows, int w
 
 // D [R][T] = c o (E A') on the GPU
 int optiq_gemm_D(const float * A, int64_t T, int n, const float * E, int64_t R, const float * c, float * D, int device);
+
+// The pull of a router (engine/router.cu): the stream error G of the channels a writer writes into, G_rt = E_r . A_t + W_r . Ad_t + S_rt, goes to the router that
+// reads the stream as Z = Rt G (Rt [Ne][R], the norm weight folded in). out [T][R] bf16 (or null: only the sums) is the offset Rt' Sinv Z that every row takes as
+// its pull, Sinv [Ne][Ne] = (Rt Rt')^-1. With drift and left [T][Ne] (the logits of the distance of the router input and what the router fitted to its input leaves of it) the
+// offset is Rt' Sinv c left, c = |Z| / |drift| the scale of the token (the writers answer what the reader cannot). stats [4]: sum G^2 and sum Z^2 of the rows E, and with
+// drift the tokens without an offset and the sum of the squared cosines of Z and drift of the others.
+// A [T][n] float or A16 bf16 are the quantized inputs, Ad [T][n] bf16 their distance from the vanilla ones (or null), W [R][n] the vanilla rows (with Ad), E [R][n] their
+// rounding error, S [T][R] bf16 or null
+int optiq_router_pull(const float * A, const uint16_t * A16, const uint16_t * Ad, int64_t T, int n, const float * W, const float * E, int64_t R,
+                      const uint16_t * S, const float * Rt, int Ne, const float * Sinv, const float * drift, const float * left, uint16_t * out, double * stats, int device);
+
+// The fit of a router (engine/router.cu, driver/router.cpp), X [T][n] the inputs as A float or A16 bf16: out [T][E] = X M' (M [E][n]); G [n][n] = sum_t s_t^2 x_t x_t' and
+// C [E][n] = sum_t s_t^2 Wd_t x_t' (Wd [T][E]); Z [k][n] = B G^-1 for the rows B [k][n] of a symmetric positive G, 1 when G is not positive
+int optiq_router_logits(const float * A, const uint16_t * A16, int64_t T, int n, const float * M, int E, float * out, int device);
+int optiq_router_gram(const float * A, const uint16_t * A16, int64_t T, int n, const float * s, const float * Wd, int E, double * G, double * C, int device);
+int optiq_router_solve(const double * G, int n, const double * B, int k, double * Z, int device);
 
 // dst += src over n floats of device memory, on `stream` (a cudaStream_t on the current device): the sums of a capture
 int optiq_device_accumulate(float * dst, const float * src, int64_t n, void * stream);

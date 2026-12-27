@@ -13,6 +13,21 @@ struct item {
     optiq_buffer<uint8_t> all_q;
 };
 
+// The writer of a layer that a router with method fit reads after, kept for the stage of the router: what it needs to search the writer again for what the reader leaves.
+// The buffers are the ones of the storage (optiq-storage.h), so what is kept counts in the budget of the run; the stage of the router follows the writer in the same layer
+// and takes it, and the sweep drops what is left at the start of a layer
+struct cofit_writer {
+    std::string name;
+    std::shared_ptr<inputs> inp;
+    wtensor w;
+    optiq_buffer<uint8_t> rows;
+    int qt = 0;
+};
+static std::map<std::string, cofit_writer> g_cofit;          // by the name of the router
+static std::string g_cofit_redo;                             // the writer the last stage searched again (the stages run one at a time)
+std::string optiq_cofit_redo() { return std::exchange(g_cofit_redo, std::string()); }
+void optiq_cofit_clear() { g_cofit.clear(); g_cofit_redo.clear(); }
+
 // Non-group stages score each tensor at its own output; matrix-bank members are independent slices.
 int run_plain_stage(const std::vector<std::string> & bases, const std::string & L, const std::vector<int> & devs,
                     optiq_dumps & D, sink & out) {
@@ -110,6 +125,49 @@ int run_plain_stage(const std::vector<std::string> & bases, const std::string & 
                     (long long) active, (long long) total, head, inp->pull_rms_eps);
         }
         inp->S = (inp->Ad || D.exit_drift) ? make_drift(D, it.w.name, it.w.ne1, inp->T) : nullptr;
+        if (it.qt == GGML_TYPE_F32) {            // method fit: the router refitted to the input it reads (router_fit), as float rows
+            optiq_buffer<uint8_t> rows(it.pw->plain_rows());
+            cofit_writer writer;                  // the writer of the layer kept for this router (name empty: none)
+            if (const auto kept = g_cofit.find(it.w.name); kept != g_cofit.end()) { writer = std::move(kept->second); g_cofit.erase(kept); }
+            if (!is_router_tensor(it.w.name)) fprintf(stderr, "%s: method fit is for the router of the architecture only; the tensor is kept\n", it.w.name.c_str());
+            else if (!router_source_f32(it.w.name)) fprintf(stderr, "%s: method fit needs a router that is float in the model file; the tensor is kept\n", it.w.name.c_str());
+            else {
+                optiq_buffer<float> dW, drift, left;
+                router_fit_report rep;
+                const bool cofit = !writer.name.empty();
+                if (router_fit(it.w, *inp, n, g_expert_used, devs[0], dW, rep, cofit ? &drift : nullptr, cofit ? &left : nullptr)) {
+                    float * const f = reinterpret_cast<float *>(rows.data());
+                    for (size_t i = 0; i < dW.size(); ++i) f[i] += dW[i];
+                    fprintf(stderr, "%s: fitted to its quantized input, the router-visible energy %.4e -> %.4e (%.1f %%)", it.w.name.c_str(), rep.plain_before, rep.plain_after,
+                            100.0 * rep.plain_after / std::max(rep.plain_before, 1e-30));
+                    if (rep.top) fprintf(stderr, ", tokens with another top-%d set of experts %.3f %% -> %.3f %%", rep.top, 100.0 * (double) rep.flips_before / (double) rep.tokens,
+                                         100.0 * (double) rep.flips_after / (double) rep.tokens);
+                    fprintf(stderr, "\n");
+                    // the writer searched again for what the reader leaves: its pull moves the logits by minus that, the rows it has are its start, and the router is fitted once
+                    // more on the input it reads from the new rows (the sweep runs this stage again)
+                    std::vector<float> Rt, Minv;
+                    int Ne = 0;
+                    if (cofit && writer.inp->T != inp->T) fprintf(stderr, "%s: not searched again, it has %lld tokens and the router %lld\n", writer.name.c_str(), (long long) writer.inp->T, (long long) inp->T);
+                    else if (cofit && router_matrix(writer.name, D, writer.w.ne1, Rt, Ne) && Ne == (int) it.w.ne1 && router_metric(Rt, writer.w.ne1, Ne, Minv)) {
+                        writer.inp->U = router_offsets(*writer.inp, writer.w, writer.rows.data(), writer.qt, Rt, Ne, Minv, writer.inp->S, devs[0], &drift, &left);
+                        starts_t again;
+                        again.plain = writer.rows.data();
+                        result next;
+                        double more = 0;
+                        if (!run_split(writer.w.data.data(), writer.w.ne1, (int) writer.w.ne0, *writer.inp, again, next, more, devs, writer.qt, nullptr)) {
+                            fprintf(stderr, "engine failed on %s\n", writer.name.c_str());
+                            return 1;
+                        }
+                        writer.inp->U = nullptr;
+                        emit(out, writer.name, std::move(next.blocks));
+                        g_cofit_redo = writer.name;
+                    }
+                }
+            }
+            it.all_q = std::move(rows);
+            tensor_progress.finish();
+            continue;
+        }
         starts_t st;
         if (it.pw->current) st.plain = it.pw->plain_rows().data();
         else st = make_starts(it.w.name, 0, it.w.ne0_orig, it.w.data.data(), it.w.ne1, n, *inp, it.pw->plain_rows().data(), it.qt);
@@ -127,6 +185,12 @@ int run_plain_stage(const std::vector<std::string> & bases, const std::string & 
             facp = &fac;
         }
         if (!run_split(it.w.data.data(), it.w.ne1, n, *inp, st, res, secs, devs, it.qt, facp)) { fprintf(stderr, "engine failed on %s\n", it.w.name.c_str()); return 1; }
+        // a writer that the router reads the stream after, when the recipe fits that router (and the router is float in the file): kept for the stage of the router, which
+        // searches it again for what the reader leaves (router.cpp)
+        if (const std::string rn = router_of_writer(it.w.name); !rn.empty() && type_for(rn) == GGML_TYPE_F32 && wanted(rn) && router_source_f32(rn) && inp->T > 0 && inp->Ad) {
+            cofit_writer & k = g_cofit[rn];
+            k.name = it.w.name; k.inp = inp; k.w = it.w; k.rows = res.blocks; k.qt = it.qt;
+        }
         tensor_progress.finish();
         report(it.w.name, facp ? "through the activation" : "", res.rep, median_peak(res.row_dmax), it.w.ne1, secs);
         it.all_q = std::move(res.blocks);

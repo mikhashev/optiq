@@ -24,7 +24,7 @@ Routers are searched in their own stages before expert inputs are captured.
 > The log shows it: a stage sits on one tensor for many minutes and the broken rows hardly move between the passes (`member broken rows A -> B` with B close to A).
 > The type cannot hold some token under the bound of the tail (outlier activations), and the search cannot add precision the format does not have.
 >
-> 1. Raise the type of that tensor in that layer in the recipe: `ffn_down_exps` q6_K to q8_0, for example; if q8_0 does not converge either, keep it in bf16 (`type: bf16, method: plain`).
+> 1. Raise the type of that tensor in that layer in the recipe: `ffn_down_exps` q6_K to q8_0, for example; if q8_0 does not converge either, keep it in bf16 (`type: bf16, method: keep`).
 > 2. Move the rows of that layer and of the later ones out of the output directory.
 > 3. Resume with `--ol-from N --ol-load-rows <dir> --ol-recipe <edited recipe>` and export with the same recipe.
 
@@ -77,6 +77,8 @@ D_t = c_t \, a_t^{\top} e \; (+ R_t)
 where $`R_t`$ is the error that the rounding of the *other* members of an output group puts on the same output (see
 [below](#output-groups-the-moe-down-projection)). For a single tensor $`R_t = 0`$ in J. A reference pull, of a single tensor or of a group,
 enters only the secondary energy.
+
+<details><summary>The energy κ2, the bound t_r and the tail J</summary>
 
 Two quantities of the vector $`D = (D_1, \dots, D_{T_O})`$ over the $`T_O`$ tokens of the output are used.
 For a dense tensor with paired inputs, the secondary energy uses $`D+u`$, where the clipped reference pull
@@ -133,6 +135,8 @@ points are found per row by safeguarded Newton iterations on the GPU, with sums 
 over the tokens and from the saddle points the row had at its previous evaluation ($`K'`$ increases with $`s`$, so the root does not depend on
 the start: about 1.2 passes a solve instead of 10).
 
+</details>
+
 **Why this and not a mean error.** A single token whose error is as large as the signal can send the whole generated
 trajectory away from the bf16 one, so what has to be protected is the worst tokens over the whole vocabulary, not the
 average. The tail is governed by the largest contributions, not by the sum of squares, and a Gaussian error model
@@ -147,6 +151,8 @@ $`\kappa_2`$ is the objective that remains. There are no tuned constants in the 
 numerical floors (below).
 
 ### Why a root-mean-square does not describe the tail
+
+<details><summary>A sum of heavy-tailed terms, against the Gaussian of the same RMS</summary>
 
 The error of a row is a sum $`\Delta = \sum_l e_l a_l`$ of many heavy-tailed terms. Treat each term as Laplace with
 scale $`b_l`$ ($`b_l^2 = w_l e_l^2 / 2`$ for an input of variance $`w_l`$). The moment generating function of a Laplace variable is
@@ -171,7 +177,11 @@ Inside one output
 vector the bulk of the error is Gaussian; the tail comes from the scale varying between tokens and from rare single
 elements, which is why no fixed parametric family fits and the engine uses the empirical $`K`$ (next subsection).
 
+</details>
+
 ### Channel-wise form and the empirical cumulant
+
+<details><summary>Why the engine takes the empirical cumulant of the output itself</summary>
 
 Written through its channels the output error is $`D = \sum_l e_l a_l`$, and if the channels were independent
 $`K_D(s) = \sum_l K_l(s e_l)`$ with $`K_l(u) = \ln \mathbb{E}\, e^{u a_l}`$ per input channel (per expert). For Laplace-distributed
@@ -187,6 +197,8 @@ matrices stop being positive. And channels are **not** independent within a toke
 than the plain quantizer's. The engine therefore uses the exact empirical cumulant function
 $`K(s) = \ln \frac{1}{T_O}\sum_t e^{s D_t}`$ of the output itself, with $`D_t = \sum_l e_l a_{tl}`$ computed per token.
 
+</details>
+
 ## The search
 
 All K-quants share one parametrisation. A super-block of 256 weights has an fp16 scale $`d`$ (and for the affine types an
@@ -199,6 +211,8 @@ integer code $`q`$:
 
 The search works on these integers directly (`optiq-fmt.h` unpacks a ggml block into this form and packs it back, bit
 exact), so every state it visits is a valid ggml block and nothing is re-quantized afterwards.
+
+<details><summary>The moves: line searches, moves on J, IQ moves, starts, the pull to the vanilla output</summary>
 
 **Local line searches.** Let $`g = Ge + v`$ and $`f(e) = e^{\top}Ge + 2v^{\top}e`$. A move changes $`e`$ by
 $`s\,u`$ for a direction $`u`$ with a fixed support; along it $`f`$ is an exact quadratic
@@ -269,6 +283,8 @@ Both rules use the bound the search already has, no extra constant. The pull is 
 with the second rule, and the energy of every row is evaluated again. For projections consumed directly by RMSNorm the
 target is projected onto the reference ray per head, see [docs/pipeline.md](docs/pipeline.md).
 
+</details>
+
 ## Output groups: the MoE down projection
 
 The routed experts and the shared expert add up before anything non-linear happens, so the error that matters is the
@@ -280,6 +296,8 @@ D_{r,t} = \sum_{k \in \text{members}} c_{k,t}\; a_{k,t}^{\top} e_{k,r}
 
 with the actual router weights and shared-expert gate as $`c_{k,t}`$. The architecture's group stage
 (`ffn_down_exps`, optionally with `ffn_down_shexp`) treats all routed and compatible shared experts as one **output group**.
+
+<details><summary>The pull of the group, its memory, the search of a member</summary>
 
 With a reference the group also has a **pull** $`P_{r,t}`$: the difference of the original-weight outputs on Aq and Av, each with its own
 routing, plus residual drift in writer units, zero on the first position of a sequence. It is what the output already is from the
@@ -324,13 +342,57 @@ the pull in the energy only, in several times the time.
 `OPTIQ_CHECK=1` recomputes $`\kappa_2`$ from the group buffer after every member and compares it with the engine's own
 value: the relative difference is $`10^{-14}`$ in the runs of [docs/verification.md](docs/verification.md).
 
+</details>
+
 <!-- END mathematical exposition. -->
 
 **Rows that end broken.** In a model with few experts many rows of the down group can end with a token above $`t_r`$. Their peak is a token whose set of experts changed
 between the quantized and the bf16 run: the expert that dropped out is as large as the output of such a token, and no rounding of the other members takes it back (a pull held
-whole on those tokens raised $`\kappa_2`$ and the drift of the stream several times over). The router stays f32, so what changes is its input, the stream, and the share of changed
-sets follows the drift of the stream at the router input. In the first layer it all comes from the rounding of the attention outputs, and it falls with the type of `attn_output`
-(q4_K, q6_K, q8_0), so the lever is the type of `attn_output` in the recipe. The count of broken rows on the tokens with the same set of experts is the one that measures the rounding.
+whole on those tokens raised $`\kappa_2`$ and the drift of the stream several times over). The router stays f32, so what changes is its input, the stream. The first suspect is
+the precision of the writers of the stream, `attn_output` and `ffn_down`: where a writer cancels what the stream already has (an attention head that copies its own token and
+takes the embedding back out of some channels, for example), the stream keeps a small difference of two large terms, the rounding error of the writer, a share of its own output,
+is a large share of what is left, and a norm that weighs those channels up hands it to the router. That is the precision of the type: the lever is the type of the writer in the
+recipe (q8_0 or bf16 for the attention of such a layer). The count of broken rows on the tokens with the same set of experts is the one that measures the rounding.
+
+### The router: fit and co-fit
+
+The router that reads the stream after the attention of a layer is a small tensor that is not rounded, so its rows are free to follow the input they now read. A recipe that gives it
+`method: fit` (and type `f32`; the router must be float in the model file, else it is kept) has the stage of the router replace it by the router fitted to the quantized input, and
+the attention writer of the layer searched again for what the fitted router leaves:
+
+```yaml
+  - {name: blk.3.ffn_gate_inp.weight, type: f32, method: fit}
+```
+
+<details><summary>The fit, the offsets of the writer, the two runs of the stage</summary>
+
+<!-- BEGIN mathematical exposition (OptiQ-RG-1.0, Section 3, copyright 2026 Ivan K). -->
+
+With $`x_q = x_v + d`$ the input of the router ($`x_v`$ the one of the vanilla model, $`d`$ the distance the capture pairs with it) the logits of the vanilla router on the vanilla input are
+$`W x_q - W d`$, and the router $`W + \Delta W`$ reads $`x_q`$ the way $`W`$ read $`x_v`$ when $`\Delta W x_q = -W d`$ in the least squares over the tokens:
+```math
+\Delta W = -\Big(\sum_t W d_t\, x_{q,t}^\top\Big)\Big(\sum_t x_{q,t}\, x_{q,t}^\top\Big)^{-1}.
+```
+The fit takes the part of $`d`$ that is a linear function of $`x_q`$, with a ridge of $`10^{-9}`$ of the mean diagonal of the Gram matrix (the rounding of its factor only). What the
+router is asked is the choice of its top-$`k`$ experts, and the choice of a token changes only when the error of the logits crosses the gap $`\mu_t`$ between the $`k`$-th and the
+$`(k{+}1)`$-th of the vanilla logits, so every term of the sum is weighed with $`1/(\mu_t^2 + \sigma^2)`$, $`\sigma^2`$ being the measured variance over the tokens of the error of that
+pair. The first tokens of the sequences are in the fit: the writers are not pulled on them, and the router still reads them.
+
+The writers answer what is left, $`\ell_t = W d_t + \Delta W x_{q,t}`$. The error of a writer at the token $`t`$ reaches the router as $`Z_t = R_t G_t`$ ($`G`$ the error of the channels of the
+stream, $`R_t`$ the router with the norm weight in front of it and the gain of the writer folded in), through a scale of the token that the norm makes. The writer has to change $`Z`$ where it has to
+change the distance by $`-\ell_t`$, and the scale of the token is the ratio of the norms of the logits of the error and of the distance, $`c_t = \|Z_t\| / \|W d_t\|`$ (a token where they do not agree
+in sign, $`\langle W d_t, Z_t\rangle \le 0`$, is asked nothing). The offset of the pull of every row is the one that moves $`Z`$ by
+$`-c_t \ell_t`$ with the least sum of the squared changes of the channels, $`u_t = R^\top (R R^\top)^{-1} c_t \ell_t`$: the rows answer it by $`G \to G - u`$ in the span of their inputs, and a move of
+a code is taken only where the exact energy of the row with the offset goes down.
+
+<!-- END mathematical exposition. -->
+
+The offset is added to the pull after it is clipped at $`t_r`$ (it is asked at the tokens where the reader leaves most, and the clip is for what no weight takes back), except on the first
+tokens of the sequences and the tokens the tail leaves out. The stage of the router runs twice: it fits the router and searches the writer again, the writer is swapped into the model,
+the router input is captured on it and the router is fitted once more. The rows of the router are written as float (`<tensor>.q`), and `optiq.yaml` lists it with `method: fit`.
+The log of the stage has the router-visible energy and the share of the tokens whose set of experts is not the vanilla one, with the router as it was and fitted.
+
+</details>
 
 ## The pipeline
 
@@ -390,6 +452,8 @@ Details: [docs/performance.md](docs/performance.md).
 | Q4_K | 32 | 0..15 | 0 | 0..63 (0) | 0..63 | yes |
 | Q5_K | 32 | 0..31 | 0 | 0..63 (0) | 0..63 | yes |
 | Q6_K | 16 | 0..63 | 32 | 0..255 (128) | none | no |
+
+<details><summary>Legacy, IQ, MXFP4 and ternary types</summary>
 
 The legacy block types are searched too, so a tensor whose row width is not a multiple of 256 gets a portable
 quantization (the vanilla rules fall back to them: Q4_K to q5_0, Q5_K to q5_1, Q6_K to q8_0). One fp16 scale per block of
@@ -461,6 +525,8 @@ The layer driver rebuilds the graph when a tensor changes to or from a ternary t
 
 `optiq-fmt-test` checks all supported layouts against ggml: byte-exact unpack/repack and independently decoded values.
 
+</details>
+
 ## Build and usage
 
 ```bash
@@ -481,6 +547,8 @@ downloaded at the build, and without it the server has the API only). Models are
 
 The whole way from nothing to a GGUF that is measured against the stock one. The example is LFM2.5-350M-Base (a small
 model: the search takes about a minute on one GPU); for another model change the names and the number of the last layer.
+
+<details><summary>Steps 0 to 6: build, a bf16 GGUF, the texts, the recipe, the search, the GGUF, the measurement</summary>
 
 **Step 0. Build** (once).
 
@@ -585,6 +653,10 @@ A quantized layer range can also be measured without a GGUF, see *Evaluating the
 
 The sections below describe every option and the details of each step.
 
+</details>
+
+<details><summary>The options of optiq-layer and optiq-stage</summary>
+
 **Whole model, layer by layer**
 
 ```bash
@@ -612,6 +684,8 @@ vanilla capture. The layer driver supports the full format list and passes its p
 optiq-stage --model shard1.gguf --model shard2.gguf --layer 0 --dump /dev/shm/ol/L0.s7/ad. --out out --stage 7 --qtype q4_K
 optiq-stage --model ... --layer 0 --out out --baseline plain|imat [--imatrix imatrix.gguf]    # ggml's own quantization
 ```
+
+</details>
 
 <details><summary>Environment variables</summary>
 
@@ -747,13 +821,15 @@ tensors:                      # first match is by exact name
   - {name: output_norm.weight, type: f32, method: keep}
 ```
 
-`method` is `optiq` (the OptiQ search), `plain` (ggml), `keep`, or `rows` (`optiq-layer` only: the rows of the tensor are taken as they are from `--ol-load-rows`, `<tensor>.q`, and its stages are not run, for a layer that is already searched); without it a supported search format on a layer matrix is `optiq`, any other
+`method` is `optiq` (the OptiQ search), `plain` (ggml), `keep`, `fit` (the router of a mixture of experts fitted to its input, with the writer searched again for what it leaves, [see](#the-router-fit-and-co-fit); type `f32`), or `rows` (`optiq-layer` only: the rows of the tensor are taken as they are from `--ol-load-rows`, `<tensor>.q`, and its stages are not run, for a layer that is already searched); without it a supported search format on a layer matrix is `optiq`, any other
 type `plain`. `llama-quantize --recipe recipe.yaml` reads the same file as per-tensor type overrides (`--tensor-type` on the
 command line wins), and `--recipe-out` writes it, also from a real run. `optiq-layer` writes the recipe of what it
 quantized to `rows/optiq.yaml`, which `llama-quantize --optiq-dir` takes as authoritative for those tensors.
 With a quantized source such as Q8_0 or MXFP4, the layer driver keeps a searchable source type when its blocks are
 no larger per weight than the requested type. Export installs the searched rows even when the source and output types
 match. Already quantized tensors without an entry in the OptiQ manifest are copied byte for byte.
+
+<details><summary>Name and metadata of the export, rows padded to whole blocks</summary>
 
 **Name and metadata of the export.** The name of the file ends with its format, which is where the Hugging Face parser
 looks for it: whatever output name is given gets `-<FTYPE>` (if it does not end with it already, or with a format label of
@@ -781,6 +857,10 @@ A K type on a tensor whose row width is not a multiple of 256 can still be force
 with zero channels, which only this build reads (`llama-quantize` warns). The portable way is a type whose block fits
 (q4_0 ... q8_0), which is what the vanilla recipe picks for such tensors.
 
+</details>
+
+<details><summary>Evaluating the result without a GGUF, the stock llama.cpp pipeline</summary>
+
 **Evaluating the result.** The `.q` files can be put into the loaded model by `llama-perplexity`, so perplexity and KL
 divergence of the quantized layers are measured without assembling a GGUF:
 
@@ -805,7 +885,11 @@ llama-perplexity -m out.gguf        -f pansophia-heldout.txt -c 512 -ngl 99 --ch
 
 `--tensor-type` patterns are regexes; the first match wins.
 
+</details>
+
 ## Repository layout
+
+<details><summary>The directories</summary>
 
 | path | contents |
 |---|---|
@@ -818,6 +902,8 @@ llama-perplexity -m out.gguf        -f pansophia-heldout.txt -c 512 -ngl 99 --ch
 | `tools/optiq/quality` | `optiq-quality`: how far a quantized model is from its reference (TV, CVaR, LDD, the chance of a whole answer); `prompts.txt`, the 150 chat prompts built into it; `plot-quality.py`, the comparison image |
 | `docs` | [optiq-quality.md](docs/optiq-quality.md), [architectures.md](docs/architectures.md), [engine.md](docs/engine.md), [pipeline.md](docs/pipeline.md), [performance.md](docs/performance.md), [upstream-changes.md](docs/upstream-changes.md), [verification.md](docs/verification.md) |
 | `tools/optiq/layer-sweep`, `layer-sens`, `err-dump`, `act-stats` | analysis: per-layer type selection with a carried stream (`llama-layer-sweep -m model-bf16.gguf -f text.txt -ngl 99 --gbfit 14` fits the picks to 14 GiB; `--ls-help`), KLD sensitivity of a layer to output noise, element-wise error dumps, activation statistics |
+
+</details>
 
 `optiq-layer` cuts the graph with `QS_START` / `QS_STOP` through `src/models/optiq-cut.h`, wired into the graph builders
 of the architectures above; `layer-sweep` and `layer-sens` take the nodes, the tensors of a layer and the width of the stream from

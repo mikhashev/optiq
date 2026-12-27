@@ -92,6 +92,10 @@ struct optiq_arch {
     std::string entry_node;
     // the activations of the feed-forward blocks (above); empty: the rows of the projections are scored at their own output
     std::vector<optiq_activation> activations;
+    // the router that reads the stream after the attention writers (its weight and the norm in front of it, basenames): a recipe that gives it method fit has it fitted to
+    // the input it reads, and the attention writer searched again for what the fitted router leaves (driver/router.cpp); empty: no router after the attention block
+    std::string router;
+    std::string router_norm;
 };
 
 const optiq_arch * optiq_arch_find(const std::string & name);
