@@ -102,12 +102,17 @@ std::shared_ptr<const optiq_buffer<uint16_t>> router_offsets(const inputs & in, 
     return out;
 }
 
-// the first K of the E logits z by size, in the order of the index: the set of the experts of a token
-static void top_set(const double * z, int E, int K, std::vector<int> & idx) {
+// the first K of the E logits z by size, in the order of the index: the set of the experts of a token;
+// returns true when the K-th and (K+1)-th logits tie exactly (so the top-K boundary is ambiguous).
+static bool top_set(const double * z, int E, int K, std::vector<int> & idx) {
     idx.resize((size_t) E);
     for (int i = 0; i < E; ++i) idx[(size_t) i] = i;
-    std::partial_sort(idx.begin(), idx.begin() + K, idx.end(), [&](int a, int b) { return z[a] > z[b]; });
+    const int lim = K < E ? K + 1 : K;
+    std::partial_sort(idx.begin(), idx.begin() + lim, idx.end(),
+                      [&](int a, int b) { return z[a] > z[b] || (z[a] == z[b] && a < b); });
+    const bool tie = (K > 0 && K < E && z[idx[(size_t) K - 1]] == z[idx[(size_t) K]]);
     std::sort(idx.begin(), idx.begin() + K);
+    return tie;
 }
 
 // BEGIN mathematical exposition (OptiQ-RG-1.0, Section 3, copyright 2026 Ivan K).
@@ -145,30 +150,83 @@ bool router_fit(const wtensor & w, const inputs & in, int n, int K, int device, 
     Wx.resize_uninitialized((size_t) T * E); Wd.resize_uninitialized((size_t) T * E); F.resize_uninitialized((size_t) T * E);
     if (optiq_router_logits(A, A16, T, n, W, E, Wx.data(), device) || optiq_router_logits(nullptr, in.Ad->data(), T, n, W, E, Wd.data(), device))
         throw std::runtime_error("the logits of the router failed on " + w.name);
+    // Exact early exit when W d == 0 everywhere (C == 0 => dW == 0 solves the regularized WLS normal equations).
+    // Still populates dW, optional drift/left co-fit buffers, and report fields.
+    bool zero_drift = true;
+    for (size_t i = 0; i < Wd.size(); ++i) {
+        if (Wd[i] != 0.0f) { zero_drift = false; break; }
+    }
+    if (zero_drift) {
+        dW.resize_uninitialized((size_t) E * n);
+        std::fill_n(dW.data(), dW.size(), 0.0f);
+        if (drift) { drift->resize_uninitialized((size_t) T * E); std::fill_n(drift->data(), drift->size(), 0.0f); }
+        if (left)  { left->resize_uninitialized((size_t) T * E);  std::fill_n(left->data(),  left->size(),  0.0f); }
+        if (gap) {
+            std::mutex mu;
+            par_for(T, [&](int64_t b, int64_t e) {
+                std::vector<double> zv(E);
+                std::vector<int> top_v;
+                int64_t tv = 0;
+                for (int64_t t = b; t < e; ++t) {
+                    const float * const zx = Wx.data() + (size_t) t * E;
+                    for (int i = 0; i < E; ++i) zv[(size_t) i] = (double) zx[i];
+                    tv += top_set(zv.data(), E, K, top_v);
+                }
+                std::lock_guard<std::mutex> lk(mu);
+                rep.ties_vanilla += tv;
+            }, 256);
+        }
+        rep.tokens = T;
+        rep.top = gap ? K : 0;
+        return true;
+    }
+    // Fixed relative variance floor chosen prior to benchmarking:
+    //   rel = 1e-6 * max_t(g[t]^2) guarantees weight ratio <= 1 + 1e6 for ANY gap distribution
+    //   (well within float32 24-bit mantissa ~1.7e7 for engine/router.cu:239-270 tiles) while
+    //   remaining scale-invariant in logit units. Fallback 1.0 triggers ONLY when var == 0 and
+    //   g[t] == 0 for every token (uniform weights).
+    static constexpr double kRouterVarFloorRel = 1e-6;
     optiq_buffer<float> sw((size_t) T, 1.0f);                    // the square roots of the weights of the tokens
+    optiq_buffer<float> gaps;
+    double var_eff = 0.0;
     if (gap) {
-        optiq_buffer<float> gaps((size_t) T, 0.0f);
+        gaps.resize_uninitialized((size_t) T);
         float * const g = gaps.data();
         std::mutex mu;
-        double var = 0;
+        double var = 0, g_max2 = 0;
         par_for(T, [&](int64_t b, int64_t e) {
             std::vector<double> zv(E);
             std::vector<int> idx((size_t) E);
-            double s2 = 0;
+            double s2 = 0, local_max2 = 0;
             for (int64_t t = b; t < e; ++t) {
                 const float * const zx = Wx.data() + (size_t) t * E, * const zd = Wd.data() + (size_t) t * E;
                 for (int i = 0; i < E; ++i) { zv[(size_t) i] = (double) zx[i] - zd[i]; idx[(size_t) i] = i; }
-                std::partial_sort(idx.begin(), idx.begin() + K + 1, idx.end(), [&](int a, int c) { return zv[(size_t) a] > zv[(size_t) c]; });
-                g[t] = (float) (zv[(size_t) idx[(size_t) K - 1]] - zv[(size_t) idx[(size_t) K]]);
+                std::partial_sort(idx.begin(), idx.begin() + K + 1, idx.end(),
+                                  [&](int a, int c) { return zv[(size_t) a] > zv[(size_t) c] || (zv[(size_t) a] == zv[(size_t) c] && a < c); });
+                const double gt = zv[(size_t) idx[(size_t) K - 1]] - zv[(size_t) idx[(size_t) K]];
+                g[t] = (float) gt;
+                const double g2t = (double) g[t] * g[t];
+                if (g2t > local_max2) local_max2 = g2t;
                 const double pair = (double) zd[idx[(size_t) K - 1]] - zd[idx[(size_t) K]];
                 s2 += pair * pair;
             }
             std::lock_guard<std::mutex> lk(mu);
             var += s2;
+            if (local_max2 > g_max2) g_max2 = local_max2;
         }, 256);
         var /= (double) T;
+        // Order: (1) scale-invariant variance floor first (fallback 1.0 only if var == 0 and max(g^2) == 0),
+        // then (2) always-on max-1 weight normalization so 0 < s[t] <= 1 (exact normal-equation invariance
+        // follows from the trace-proportional ridge on G).
+        var_eff = std::max(var, kRouterVarFloorRel * g_max2);
+        if (var_eff == 0.0) var_eff = 1.0;
+        double m_min = std::numeric_limits<double>::infinity();
+        for (int64_t t = 0; t < T; ++t) {
+            const double d = (double) g[t] * g[t] + var_eff;
+            if (d < m_min) m_min = d;
+        }
         float * const s = sw.data();
-        for (int64_t t = 0; t < T; ++t) s[t] = (float) (1.0 / std::sqrt((double) g[t] * g[t] + var));
+        for (int64_t t = 0; t < T; ++t) s[t] = (float) std::sqrt(m_min / ((double) g[t] * g[t] + var_eff));
     }
     // the least squares (engine/router.cu): G = sum s^2 x x' with the ridge, C = sum s^2 W d x', dW = -C G^-1
     const float * const s = sw.data();
@@ -193,24 +251,31 @@ bool router_fit(const wtensor & w, const inputs & in, int n, int K, int device, 
         std::vector<double> zq(E), zv(E), zf(E);
         std::vector<int> top_v, top_q, top_f;
         double wb = 0, pb = 0, pa = 0, wa = 0;
-        int64_t fb = 0, fa = 0;
+        int64_t fb = 0, fa = 0, tv = 0;
+        const float * const g_ptr = gap ? gaps.data() : nullptr;
         for (int64_t t = b; t < e; ++t) {
-            const double st2 = (double) s[t] * s[t];
+            const double wt = gap ? (1.0 / ((double) g_ptr[t] * g_ptr[t] + var_eff)) : 1.0;
             for (int i = 0; i < E; ++i) {
                 const double q = Wx[(size_t) t * E + i], g = Wd[(size_t) t * E + i], f = F[(size_t) t * E + i];
                 zq[(size_t) i] = q; zv[(size_t) i] = q - g; zf[(size_t) i] = q + f;
-                wb += st2 * g * g; pb += g * g; pa += (g + f) * (g + f); wa += st2 * (g + f) * (g + f);
+                wb += wt * g * g; pb += g * g; pa += (g + f) * (g + f); wa += wt * (g + f) * (g + f);
                 if (dr) dr[(size_t) t * E + i] = (float) g;
                 if (lf) lf[(size_t) t * E + i] = (float) (g + f);
             }
             if (gap) {
-                top_set(zv.data(), E, K, top_v); top_set(zq.data(), E, K, top_q); top_set(zf.data(), E, K, top_f);
-                fb += !std::equal(top_v.begin(), top_v.begin() + K, top_q.begin());
-                fa += !std::equal(top_v.begin(), top_v.begin() + K, top_f.begin());
+                if (top_set(zv.data(), E, K, top_v)) {
+                    ++tv;
+                } else {
+                    top_set(zq.data(), E, K, top_q);
+                    top_set(zf.data(), E, K, top_f);
+                    fb += !std::equal(top_v.begin(), top_v.begin() + K, top_q.begin());
+                    fa += !std::equal(top_v.begin(), top_v.begin() + K, top_f.begin());
+                }
             }
         }
         std::lock_guard<std::mutex> lk(mu);
-        rep.before += wb; rep.plain_before += pb; rep.plain_after += pa; rep.after += wa; rep.flips_before += fb; rep.flips_after += fa;
+        rep.before += wb; rep.plain_before += pb; rep.plain_after += pa; rep.after += wa;
+        rep.flips_before += fb; rep.flips_after += fa; rep.ties_vanilla += tv;
     }, 256);
     rep.tokens = T;
     rep.top = gap ? K : 0;

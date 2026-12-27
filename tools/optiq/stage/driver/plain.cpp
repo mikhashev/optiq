@@ -140,8 +140,17 @@ int run_plain_stage(const std::vector<std::string> & bases, const std::string & 
                     for (size_t i = 0; i < dW.size(); ++i) f[i] += dW[i];
                     fprintf(stderr, "%s: fitted to its quantized input, the router-visible energy %.4e -> %.4e (%.1f %%)", it.w.name.c_str(), rep.plain_before, rep.plain_after,
                             100.0 * rep.plain_after / std::max(rep.plain_before, 1e-30));
-                    if (rep.top) fprintf(stderr, ", tokens with another top-%d set of experts %.3f %% -> %.3f %%", rep.top, 100.0 * (double) rep.flips_before / (double) rep.tokens,
-                                         100.0 * (double) rep.flips_after / (double) rep.tokens);
+                    if (rep.top) {
+                        const int64_t denom = rep.tokens - rep.ties_vanilla;
+                        if (denom > 0) {
+                            fprintf(stderr, ", tokens with another top-%d set of experts %.3f %% -> %.3f %%", rep.top,
+                                    100.0 * (double) rep.flips_before / (double) denom,
+                                    100.0 * (double) rep.flips_after / (double) denom);
+                            if (rep.ties_vanilla > 0) fprintf(stderr, " (%lld vanilla ties excluded)", (long long) rep.ties_vanilla);
+                        } else {
+                            fprintf(stderr, ", tokens with another top-%d set of experts n/a (all %lld vanilla ties)", rep.top, (long long) rep.ties_vanilla);
+                        }
+                    }
                     fprintf(stderr, "\n");
                     // the writer searched again for what the reader leaves: its pull moves the logits by minus that, the rows it has are its start, and the router is fitted once
                     // more on the input it reads from the new rows (the sweep runs this stage again)

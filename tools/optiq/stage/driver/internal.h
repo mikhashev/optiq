@@ -253,7 +253,7 @@ std::shared_ptr<const optiq_buffer<uint16_t>> router_offsets(const inputs & in, 
 struct router_fit_report {
     double before = 0, after = 0;                 // the router-visible energy, as the fit weighs the tokens
     double plain_before = 0, plain_after = 0;     // the same, every token alike
-    int64_t tokens = 0, flips_before = 0, flips_after = 0;    // the tokens, and those whose top-K set of experts is not the vanilla one, as the router is and fitted
+    int64_t tokens = 0, flips_before = 0, flips_after = 0, ties_vanilla = 0;    // the tokens, non-tie top-K flips before/after, and exact vanilla top-K ties excluded from flip counts
     int top = 0;                                  // K (0: not counted)
 };
 bool router_fit(const wtensor & w, const inputs & in, int n, int K, int device, optiq_buffer<float> & dW, router_fit_report & rep,

@@ -132,6 +132,88 @@ static void fit_test() {
     puts("router fit: the normal equations, the gap of the choice, the report and the logits agree with the construction");
 }
 
+// degenerate and boundary cases of router_fit: joint zero with zero drift (co-fit contract),
+// var==0 with exact vanilla ties and non-boundary drift, tiny router weights, and K=E / T=0
+static void fit_degenerate_test() {
+    std::mt19937 rng(2026);
+    std::normal_distribution<float> normal(0, 1);
+
+    // Case A: joint zero (g==0, var==0, Wd==0) -> early exit must populate dW, drift, left, and ties_vanilla
+    {
+        const int E = 4, n = 16, K = 2;
+        const int64_t T = 64;
+        wtensor w; w.name = "blk.1.ffn_gate_inp.weight"; w.ne0 = n; w.ne1 = E; w.ne2 = 1;
+        w.data.resize_uninitialized((size_t) E * n);
+        for (int j = 0; j < n; ++j) {
+            const float v = normal(rng);
+            for (int e = 0; e < E; ++e) w.data[(size_t) e * n + j] = v;
+        }
+        auto A = std::make_shared<optiq_buffer<float>>((size_t) T * n);
+        auto Ad = std::make_shared<optiq_buffer<uint16_t>>((size_t) T * n, 0);
+        for (auto & v : *A) v = normal(rng);
+        inputs in; in.A = A; in.Ad = Ad; in.T = T;
+        optiq_buffer<float> dW, drift, left;
+        router_fit_report rep;
+        check(router_fit(w, in, n, K, 0, dW, rep, &drift, &left), "joint zero Wd==0 succeeds");
+        check(dW.size() == (size_t) E * n && drift.size() == (size_t) T * E && left.size() == (size_t) T * E, "early exit populates co-fit buffers");
+        for (float v : dW) check(v == 0.0f, "early exit dW is zero");
+        for (float v : drift) check(v == 0.0f, "early exit drift is zero");
+        for (float v : left) check(v == 0.0f, "early exit left is zero");
+        check(rep.tokens == T && rep.top == K && rep.ties_vanilla == T && rep.flips_before == 0 && rep.flips_after == 0, "early exit counts all vanilla ties");
+    }
+
+    // Case B: var==0 (boundary pair A,B untouched) + 32 exact vanilla ties + non-boundary drift on C causing 96 flips
+    {
+        const int E = 4, n = 16, K = 1;
+        const int64_t T = 128;
+        wtensor w; w.name = "blk.2.ffn_gate_inp.weight"; w.ne0 = n; w.ne1 = E; w.ne2 = 1;
+        w.data.resize_uninitialized((size_t) E * n);
+        std::fill_n(w.data.data(), w.data.size(), 0.0f);
+        w.data[0 * n + 0] = 5.0f;
+        w.data[1 * n + 0] = 5.0f; w.data[1 * n + 1] = -4.0f;
+        w.data[2 * n + 0] = 0.9f; w.data[2 * n + 2] = 1.0f;
+        w.data[3 * n + 0] = -2.0f;
+        auto A = std::make_shared<optiq_buffer<float>>((size_t) T * n, 0.0f);
+        auto Ad = std::make_shared<optiq_buffer<uint16_t>>((size_t) T * n, 0);
+        for (int64_t t = 0; t < T; ++t) {
+            (*A)[(size_t) t * n + 0] = 1.0f;
+            (*A)[(size_t) t * n + 1] = (t < 32) ? 0.0f : 1.0f;
+            for (int j = 2; j < n; ++j) (*A)[(size_t) t * n + j] = 0.2f * normal(rng);
+            (*A)[(size_t) t * n + 2] += 10.0f;
+            (*Ad)[(size_t) t * n + 2] = to_bf16(10.0f);
+        }
+        inputs in; in.A = A; in.Ad = Ad; in.T = T;
+        optiq_buffer<float> dW, drift, left;
+        router_fit_report rep;
+        check(router_fit(w, in, n, K, 0, dW, rep, &drift, &left), "joint zero with non-boundary drift succeeds");
+        check(rep.ties_vanilla == 32 && rep.flips_before == 96 && rep.flips_after == 0, "ties excluded and non-tie flips eliminated");
+        for (float v : dW) check(std::isfinite(v), "finite dW on joint zero with flips");
+        check(std::isfinite(rep.before) && std::isfinite(rep.after), "finite weighted energies");
+    }
+
+    // Case C: tiny router weights W ~ 1e-20 with X ~ 1 (must not overflow float32 tile GEMM) and boundaries K=E, T=0
+    {
+        const int E = 4, n = 16, K = 1;
+        const int64_t T = 128;
+        wtensor w; w.name = "blk.3.ffn_gate_inp.weight"; w.ne0 = n; w.ne1 = E; w.ne2 = 1;
+        w.data.resize_uninitialized((size_t) E * n);
+        for (auto & v : w.data) v = 1e-20f * normal(rng);
+        auto A = std::make_shared<optiq_buffer<float>>((size_t) T * n);
+        auto Ad = std::make_shared<optiq_buffer<uint16_t>>((size_t) T * n);
+        for (size_t i = 0; i < A->size(); ++i) { (*A)[i] = normal(rng); (*Ad)[i] = to_bf16(0.25f * (*A)[i]); }
+        inputs in; in.A = A; in.Ad = Ad; in.T = T;
+        optiq_buffer<float> dW;
+        router_fit_report rep;
+        check(router_fit(w, in, n, K, 0, dW, rep), "tiny router weights succeed without f32 overflow");
+        for (float v : dW) check(std::isfinite(v), "finite dW on tiny router weights");
+        check(router_fit(w, in, n, E, 0, dW, rep) && rep.top == 0, "K=E boundary uses uniform weights");
+        inputs empty = in; empty.T = 0;
+        check(!router_fit(w, empty, n, K, 0, dW, rep), "T=0 returns false");
+    }
+
+    puts("router fit degenerate: joint zero, non-boundary drift with ties, tiny weights and boundaries passed");
+}
+
 // what the engine makes of the error of the rows of a writer: G = E A', Z = Rt G, the offset Rt' Sinv Z, and with the logits of the distance Rt' Sinv c left
 static void offsets_test() {
     const int R = 24, n = 40, Ne = 5;
@@ -265,6 +347,7 @@ int main() {
         names_test(path.string());
         matrix_test(n, E, rv, nv);
         fit_test();
+        fit_degenerate_test();
         offsets_test();
         offset_clip_test();
         gguf_free(file); ggml_free(ctx);
