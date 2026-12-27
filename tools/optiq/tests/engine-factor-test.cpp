@@ -3,7 +3,7 @@
 // See the repository LICENSING.md for mathematical and third-party material.
 
 #include "../stage/optiq-engine.h"
-#include "../stage/optiq-fmt.h"
+#include "../stage/format/optiq-fmt.h"
 #include "ggml.h"
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -165,6 +165,23 @@ static void formula_test() {
     }
 }
 
+// The curvature of the rows with a factor of their tokens is summed over the tokens in pieces (OPTIQ_PAIR_TOKENS caps the piece; the piece is otherwise as
+// large as 64 MiB of pairs allow, which the 768 tokens of this problem never reach): a piece of 17 tokens, and of one, give the energy of the direct evaluation too
+static void pieces_test() {
+    for (const char * piece : { "17", "1" }) {
+        setenv("OPTIQ_PAIR_TOKENS", piece, 1);
+        dense P(7, false);
+        const ggml_type qt = GGML_TYPE_Q4_K;
+        auto plain = quantize(P.x, P.R, P.n, qt);
+        optiq_factor fac{ OQ_ACT_SILU, OQ_ROLE_ALONE, nullptr };
+        const auto o = run(P, plain, &fac);
+        const double expected = metric(P, P.kappa(OQ_ACT_SILU, OQ_ROLE_ALONE), error(o.q, P.x, qt), {}, false);
+        printf("pieces of %s tokens: kappa2 engine %.6e, direct %.6e\n", piece, o.rep.k2, expected);
+        check(near(o.rep.k2, expected), "kappa2 of a slice with a factor, curvature in pieces, differs from the direct evaluation");
+    }
+    unsetenv("OPTIQ_PAIR_TOKENS");
+}
+
 static void pair_test() {
     for (int role : { OQ_ROLE_GATE, OQ_ROLE_UP }) {
         dense P(11, false);
@@ -284,10 +301,11 @@ static void iquant_test() {
     check(near(o.rep.k2, expected), "kappa2 of an I-quant slice with a factor differs from the direct evaluation");
 }
 
-int main() {
+static int run() {
     int devices = 0;
     if (cudaGetDeviceCount(&devices) != cudaSuccess || devices < 1) { puts("no CUDA device: skipped"); return 0; }
     formula_test();
+    pieces_test();
     pair_test();
     pull_test();
     benefit_test();
@@ -297,4 +315,9 @@ int main() {
     iquant_test();
     puts("engine factor test passed");
     return 0;
+}
+
+int main() {
+    try { return run(); }
+    catch (const std::exception & e) { std::fprintf(stderr, "FAIL: %s\n", e.what()); return 1; }
 }

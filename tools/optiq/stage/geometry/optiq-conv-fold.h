@@ -15,7 +15,7 @@
 #include <cstdio>
 #include <limits>
 #include <vector>
-#include "optiq-storage.h"
+#include "../memory/optiq-storage.h"
 
 // BEGIN mathematical exposition (OptiQ-RG-1.0, Section 3, copyright 2026 Ivan K).
 // A writer whose output reaches the residual through a causal convolution with a residual tap,

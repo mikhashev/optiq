@@ -4,7 +4,7 @@
 
 #pragma once
 
-#include "optiq-stage.h"
+#include "../optiq-stage.h"
 
 namespace optiq_reference {
 inline uint16_t bf16(float f) {
@@ -34,10 +34,12 @@ template<class Parallel>
 inline void append(optiq_dump & ref, const optiq_dump * quant, const float * values,
                    size_t offset, size_t count, size_t reserve, Parallel && parallel) {
     if (count > SIZE_MAX - offset) throw std::length_error("reference capture size overflow");
+    // (the float rows of the quantized capture start at row `base` when the groups before were compressed already)
+    const size_t base = quant && quant->C > 0 ? quant->x_base / size_t(quant->C) : 0;
     const bool paired = quant && !quant->half && ref.C > 0 && quant->C >= ref.C &&
                         offset % ref.C == 0 && count % ref.C == 0 &&
-                        offset / ref.C <= quant->X.size() / quant->C &&
-                        count / ref.C <= quant->X.size() / quant->C - offset / ref.C && ref.delta.size() == offset;
+                        offset / ref.C >= base && offset / ref.C - base <= quant->X.size() / quant->C &&
+                        count / ref.C <= quant->X.size() / quant->C - (offset / ref.C - base) && ref.delta.size() == offset;
     if (ref.delta_only && !paired) throw std::runtime_error("incomplete delta-only reference pairing");
     uint16_t * out = nullptr;
     if (!ref.delta_only) {
@@ -69,7 +71,7 @@ inline void append(optiq_dump & ref, const optiq_dump * quant, const float * val
         if (!offset) ref.delta.reserve(reserve);
         ref.delta.resize_uninitialized(offset + count);
         delta = ref.delta.data() + offset;
-        q = quant->X.data() + (offset / ref.C) * quant->C;
+        q = quant->X.data() + (offset / ref.C - base) * quant->C;
     }
     parallel(count, [&](size_t b, size_t e) {
         for (size_t i = b; i < e; ++i) {

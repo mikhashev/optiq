@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: LicenseRef-OptiQ-Restricted-1.0
 // See the repository LICENSING.md for mathematical and third-party material.
 
-#include "../stage/optiq-tap-stack.h"
+#include "../stage/geometry/optiq-tap-stack.h"
 
 #include <cmath>
 #include <cstdio>
@@ -15,7 +15,7 @@
 
 static void check(bool ok, const char * what) { if (!ok) throw std::runtime_error(std::string("tap stack check failed: ") + what); }
 
-int main() {
+static int run() {
     const int n = 12, K = 4, rows = 5;
     const int64_t seq = 7, T = 3 * seq;
     std::mt19937 rng(11);
@@ -56,4 +56,9 @@ int main() {
     printf("tap stack: form error %.3e (scale %.3e), cross error %.3e (scale %.3e)\n", worst_form, scale_form, worst_cross, scale_cross);
     printf("tap stack test passed\n");
     return 0;
+}
+
+int main() {
+    try { return run(); }
+    catch (const std::exception & e) { std::fprintf(stderr, "FAIL: %s\n", e.what()); return 1; }
 }

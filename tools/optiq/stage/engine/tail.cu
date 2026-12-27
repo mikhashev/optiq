@@ -10,15 +10,24 @@ namespace oqe {
 
 // ---------------------------------------------------------------- J descent for rows with broken tokens
 //
+// BEGIN mathematical exposition (OptiQ-RG-1.0, Section 3, copyright 2026 Ivan K).
 // at the current point the linearised change of J (sides weighted by pi) along a change dD_t = c_t A_t . de is
 // sum_t w1_t dD_t + 1/2 sum_t w2_t dD_t^2 with the tilted weights; with gJ = A' (c w1) and hJ = diag(A' (c^2 w2) A)
 // a code move of element l by delta has the second order change delta gJ_l + 1/2 delta^2 hJ_l. Every element takes
 // its best move; the whole batch is verified on the exact J by the host and halved when it does not improve.
+// END mathematical exposition.
 
-__device__ __forceinline__ float j_gain(const oq_fmt & F, float deff, float gj, float hj, int q, int & bdq) {
+__device__ __forceinline__ float j_gain(const oq_fmt & F, float deff, float gj, float hj, int q, bool repair, int & bdq) {
     float best = 0;
     bdq = 0;
     if (F.grid) return 0.0f;           // (the code of a weight of a grid type is part of an entry of the codebook: it does not move alone)
+    if (repair && !F.lut && deff != 0 && hj > 0) {
+        // The minimum of the local quadratic over the integer code interval.
+        const float dq = fminf(float(F.nmax - q), fmaxf(float(-q), -gj / (deff * hj)));
+        bdq = __float2int_rn(dq);
+        const float delta = deff * bdq;
+        return fmaxf(0.0f, -delta * (gj + 0.5f * delta * hj));
+    }
     for (int dq = -1; dq <= 1; dq += 2) {
         const int nq = q + dq;
         if (nq < 0 || nq > F.nmax) continue;
@@ -30,7 +39,7 @@ __device__ __forceinline__ float j_gain(const oq_fmt & F, float deff, float gj, 
 }
 
 __global__ void k_j_maxgain(const int * rows, int nr, int n, oq_fmt F, const float * GJ, const float * HJ, const uint8_t * Q,
-                            const uint8_t * LS, const __half * Dh, unsigned * maxgain) {
+                            const uint8_t * LS, const __half * Dh, unsigned * maxgain, bool repair) {
     const int QK = F.qk;
     const int ri = blockIdx.y;
     const int l = blockIdx.x * blockDim.x + threadIdx.x;
@@ -38,13 +47,13 @@ __global__ void k_j_maxgain(const int * rows, int nr, int n, oq_fmt F, const flo
     const int row = rows[ri];
     const float deff = __half2float(Dh[(size_t) row * (n / QK) + l / QK]) * (float) ((int) LS[(size_t) row * (n >> F.sbs) + (l >> F.sbs)] - F.offs);
     int bdq;
-    const float g = j_gain(F, deff, GJ[(size_t) ri * n + l], HJ[(size_t) ri * n + l], Q[(size_t) row * n + l], bdq);
+    const float g = j_gain(F, deff, GJ[(size_t) ri * n + l], HJ[(size_t) ri * n + l], Q[(size_t) row * n + l], repair, bdq);
     if (g > 0) atomicMax(&maxgain[ri], __float_as_uint(g));
 }
 
 // every element of a row takes its best move when its predicted gain is at least thr times the largest of the row
 __global__ void k_j_moves(const int * rows, int nr, int n, oq_fmt F, const float * GJ, const float * HJ, const float * thr,
-                          const unsigned * maxgain, uint8_t * Q, const uint8_t * LS, const __half * Dh, const int * active = nullptr) {
+                          const unsigned * maxgain, uint8_t * Q, const uint8_t * LS, const __half * Dh, bool repair, const int * active = nullptr) {
     const int QK = F.qk;
     const int ri = active ? active[blockIdx.y] : blockIdx.y;
     const int l = blockIdx.x * blockDim.x + threadIdx.x;
@@ -53,7 +62,7 @@ __global__ void k_j_moves(const int * rows, int nr, int n, oq_fmt F, const float
     const float deff = __half2float(Dh[(size_t) row * (n / QK) + l / QK]) * (float) ((int) LS[(size_t) row * (n >> F.sbs) + (l >> F.sbs)] - F.offs);
     uint8_t & q = Q[(size_t) row * n + l];
     int bdq;
-    const float g = j_gain(F, deff, GJ[(size_t) ri * n + l], HJ[(size_t) ri * n + l], q, bdq);
+    const float g = j_gain(F, deff, GJ[(size_t) ri * n + l], HJ[(size_t) ri * n + l], q, repair, bdq);
     if (bdq != 0 && g > 0 && g >= thr[ri] * __uint_as_float(maxgain[ri])) q = (uint8_t) (q + bdq);
 }
 

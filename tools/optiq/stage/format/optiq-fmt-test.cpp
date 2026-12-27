@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: LicenseRef-OptiQ-Restricted-1.0
 // See the repository LICENSING.md for mathematical and third-party material.
 
-// Checks K, legacy and IQ layouts against ggml: quantize random rows, unpack and pack again (the bytes must
+// Checks K, legacy, IQ, MXFP4 and ternary layouts against ggml: quantize random rows, unpack and pack again (the bytes must
 // come back unchanged) and rebuild the weights from the unpacked fields with the engine's formula (they must equal
 // ggml's dequantization)
 #include "ggml.h"
@@ -12,6 +12,7 @@
 #include <cstdio>
 #include <cstring>
 #include <random>
+#include <utility>
 #include <vector>
 
 static float h2f(uint16_t h) { return ggml_fp16_to_fp32((ggml_fp16_t) h); }
@@ -25,7 +26,8 @@ static int check_rows(const char * path, const char * tname) {
         { "q2_K", GGML_TYPE_Q2_K, OQ_Q2_K }, { "q3_K", GGML_TYPE_Q3_K, OQ_Q3_K }, { "q4_K", GGML_TYPE_Q4_K, OQ_Q4_K }, { "q5_K", GGML_TYPE_Q5_K, OQ_Q5_K },
         { "q6_K", GGML_TYPE_Q6_K, OQ_Q6_K }, { "q8_0", GGML_TYPE_Q8_0, OQ_Q8_0 }, { "iq4_nl", GGML_TYPE_IQ4_NL, OQ_IQ4_NL }, { "iq4_xs", GGML_TYPE_IQ4_XS, OQ_IQ4_XS },
         { "iq2_xxs", GGML_TYPE_IQ2_XXS, OQ_IQ2_XXS }, { "iq2_xs", GGML_TYPE_IQ2_XS, OQ_IQ2_XS }, { "iq2_s", GGML_TYPE_IQ2_S, OQ_IQ2_S },
-        { "iq3_xxs", GGML_TYPE_IQ3_XXS, OQ_IQ3_XXS }, { "iq3_s", GGML_TYPE_IQ3_S, OQ_IQ3_S }, { "mxfp4", GGML_TYPE_MXFP4, OQ_MXFP4 } };
+        { "iq3_xxs", GGML_TYPE_IQ3_XXS, OQ_IQ3_XXS }, { "iq3_s", GGML_TYPE_IQ3_S, OQ_IQ3_S }, { "mxfp4", GGML_TYPE_MXFP4, OQ_MXFP4 },
+        { "tq1_0", GGML_TYPE_TQ1_0, OQ_TQ1_0 }, { "tq2_0", GGML_TYPE_TQ2_0, OQ_TQ2_0 } };
     ggml_type g = GGML_TYPE_COUNT;
     int oq = 0;
     for (const auto & t : T) if (!strcmp(t.name, tname)) { g = t.g; oq = t.oq; }
@@ -77,8 +79,34 @@ int main(int argc, char ** argv) {
         { GGML_TYPE_Q5_1, OQ_Q5_1, "q5_1" }, { GGML_TYPE_Q8_0, OQ_Q8_0, "q8_0" },
         { GGML_TYPE_IQ4_NL, OQ_IQ4_NL, "iq4_nl" }, { GGML_TYPE_IQ4_XS, OQ_IQ4_XS, "iq4_xs" },
         { GGML_TYPE_IQ2_XXS, OQ_IQ2_XXS, "iq2_xxs" }, { GGML_TYPE_IQ2_XS, OQ_IQ2_XS, "iq2_xs" }, { GGML_TYPE_IQ2_S, OQ_IQ2_S, "iq2_s" },
-        { GGML_TYPE_IQ3_XXS, OQ_IQ3_XXS, "iq3_xxs" }, { GGML_TYPE_IQ3_S, OQ_IQ3_S, "iq3_s" }, { GGML_TYPE_MXFP4, OQ_MXFP4, "mxfp4" } };
+        { GGML_TYPE_IQ3_XXS, OQ_IQ3_XXS, "iq3_xxs" }, { GGML_TYPE_IQ3_S, OQ_IQ3_S, "iq3_s" }, { GGML_TYPE_MXFP4, OQ_MXFP4, "mxfp4" },
+        { GGML_TYPE_TQ1_0, OQ_TQ1_0, "tq1_0" }, { GGML_TYPE_TQ2_0, OQ_TQ2_0, "tq2_0" } };
     int ksigns_bad = 0;
+    {   // the ternary types: ggml's own quantizer puts most weights at 0, so every position of a block gets random trits here, packed by
+        // optiq-fmt.h and decoded by ggml (each weight d (q - 1)), and unpacked again
+        std::uniform_int_distribution<int> trit(0, 2);
+        for (const auto & t : { std::make_pair(GGML_TYPE_TQ1_0, OQ_TQ1_0), std::make_pair(GGML_TYPE_TQ2_0, OQ_TQ2_0) }) {
+            const oq_fmt F = oq_fmt_of(t.second);
+            int wrong = 0;
+            for (int rep = 0; rep < 64; ++rep) {
+                uint8_t cq[256], back[256], ls[8], lm[8], lsb[8], lmb[8];
+                for (int e = 0; e < 256; ++e) cq[e] = (uint8_t) trit(rng);
+                for (int j = 0; j < 8; ++j) { ls[j] = 1; lm[j] = 0; }
+                const uint16_t d = (uint16_t) ggml_fp32_to_fp16(0.03125f * (float) (rep + 1));
+                std::vector<uint8_t> blk(F.blk_bytes);
+                oq_pack(F.type, blk.data(), cq, ls, lm, d, 0);
+                float w[256];
+                ggml_get_type_traits(t.first)->to_float(blk.data(), w, 256);
+                uint16_t d2, dm2;
+                oq_unpack(F.type, blk.data(), back, lsb, lmb, &d2, &dm2);
+                for (int e = 0; e < 256; ++e) wrong += w[e] != h2f(d) * (float) ((int) cq[e] - 1) || back[e] != cq[e];
+                wrong += d2 != d || dm2 != 0;
+                for (int j = 0; j < 8; ++j) wrong += lsb[j] != 1 || lmb[j] != 0;
+            }
+            printf("%s: random trits at every position of 64 blocks: %d weights or fields wrong  %s\n", ggml_type_name(t.first), wrong, wrong ? "BAD" : "ok");
+            bad += wrong != 0;
+        }
+    }
     {   // MXFP4: the engine's codes are the values of ggml in increasing order, and the E8M0 exponents of fp16 come back
         int order_bad = 0, scale_bad = 0;
         static const int8_t ggml_values[16] = { 0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12 };

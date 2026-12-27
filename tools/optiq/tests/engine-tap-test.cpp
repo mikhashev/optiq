@@ -3,7 +3,7 @@
 // See the repository LICENSING.md for mathematical and third-party material.
 
 #include "../stage/optiq-engine.h"
-#include "../stage/optiq-fmt.h"
+#include "../stage/format/optiq-fmt.h"
 #include "ggml.h"
 #include <cuda_runtime.h>
 #include <algorithm>
@@ -307,7 +307,7 @@ static void adjoint_test() {
     }
 }
 
-int main() {
+static int run() {
     int devices = 0;
     if (cudaGetDeviceCount(&devices) != cudaSuccess || devices < 1) { puts("no CUDA device: skipped"); return 0; }
     adjoint_test();
@@ -324,4 +324,9 @@ int main() {
     paired_reference_test();
     puts("engine tap test passed");
     return 0;
+}
+
+int main() {
+    try { return run(); }
+    catch (const std::exception & e) { std::fprintf(stderr, "FAIL: %s\n", e.what()); return 1; }
 }

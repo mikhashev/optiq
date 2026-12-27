@@ -10,11 +10,13 @@ namespace oqe {
 
 // ---------------------------------------------------------------- shrinkage of the Gram matrix
 //
+// BEGIN mathematical exposition (OptiQ-RG-1.0, Section 3, copyright 2026 Ivan K).
 // The T slice tokens give a Gram matrix of rank at most T, below the width n for the experts that few tokens reach: the
 // objective is blind to the directions outside the span of the tokens and a move along them costs nothing. G is shrunk to
 // its diagonal, G_eff = (1 - rho) G + rho diag(G), with the Ledoit-Wolf intensity of the estimator of S = (c o A)'(c o A) / T
 // (rho = sum of the sampling variances of the off-diagonal entries over their squared size, no tuned constant): rho -> 0
 // with many tokens, G_eff = diag(G) (what the imatrix assumes) when the tokens say nothing about the correlations
+// END mathematical exposition.
 
 
 
@@ -43,7 +45,7 @@ __global__ void k_squared_norm(const float * x, int64_t count, double * sum) {
 __global__ void k_lw_offdiag_energy(const float * B, int n, double * sum) {
     const float * b = B + size_t(blockIdx.x) * n;
     double l2 = 0, l4 = 0;
-    for (int i = threadIdx.x; i < n; i += 128) {
+    for (int i = threadIdx.x; i < n; i += OQ_LW_NT) {
         const double q = double(b[i]) * b[i];
         l2 += q; l4 += q * q;
     }
@@ -51,12 +53,12 @@ __global__ void k_lw_offdiag_energy(const float * B, int n, double * sum) {
         l2 += __shfl_xor_sync(0xffffffffu, l2, o);
         l4 += __shfl_xor_sync(0xffffffffu, l4, o);
     }
-    __shared__ double squares[4], fourths[4];
+    __shared__ double squares[OQ_LW_NT / 32], fourths[OQ_LW_NT / 32];
     if ((threadIdx.x & 31) == 0) { squares[threadIdx.x / 32] = l2; fourths[threadIdx.x / 32] = l4; }
     __syncthreads();
     if (threadIdx.x == 0) {
         l2 = 0; l4 = 0;
-        for (int i = 0; i < 4; ++i) { l2 += squares[i]; l4 += fourths[i]; }
+        for (int i = 0; i < OQ_LW_NT / 32; ++i) { l2 += squares[i]; l4 += fourths[i]; }
         atomicAdd(sum, l2 * l2 - l4);
     }
 }

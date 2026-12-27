@@ -4,7 +4,8 @@
 
 #pragma once
 
-#include "../../../common/log-time.h"
+#include "../../../../common/log-time.h"
+#include "optiq-env.h"
 
 #include <chrono>
 #include <cstdarg>
@@ -26,12 +27,13 @@ enum class tone { label, progress, complete, warning, error };
 enum class detail { silent, full, verbose };
 
 inline detail level() {
-    if (const char * progress = std::getenv("OPTIQ_PROGRESS")) {
-        if (!std::strcmp(progress, "silent")) return detail::silent;
-        if (!std::strcmp(progress, "full")) return detail::full;
-        if (!std::strcmp(progress, "verbose")) return detail::verbose;
+    const char * progress = std::getenv("OPTIQ_PROGRESS");
+    if (progress && !std::strcmp(progress, "0")) return detail::silent;          // (the bars off: bars_enabled)
+    switch (optiq_env_choice("OPTIQ_PROGRESS", {"silent", "full", "verbose"})) {
+        case 1: return detail::full;
+        case 2: return detail::verbose;
+        default: return detail::silent;
     }
-    return std::getenv("OPTIQ_VERBOSE") ? detail::verbose : detail::silent;
 }
 
 inline bool set_level(const char * value) {

@@ -25,15 +25,24 @@ __global__ void k_scale_rows_by(float * W, int64_t T, int64_t R, const float * c
 __global__ void k_slice_violators(const float * D, int64_t T, const int * rowmap, const float * tvec, uint8_t * flag);
 __global__ void k_square(const float * a, float * b, int64_t n);
 __global__ void k_scale_copy(float * dst, const float * src, int64_t T, int n, const float * c);
+__global__ void k_tq_hc_sample(const float * x, const uint8_t * codes, const __half * scales, int64_t count, uint64_t offset,
+                              int step, float * logits, float * error);
+__global__ void k_tq_hc_update(const float * x, const uint8_t * codes, const __half * scales, int64_t count, uint64_t offset,
+                              int step, const float * gradient, const float * pull, float * logits, float2 * moments);
+__global__ void k_tq_hc_harden(const float * x, const __half * scales, int64_t count, const float * logits, uint8_t * codes);
 
 // ---- objective.cu
 template <int NT>
 __global__ void k_objective(const float * D, int64_t T, int64_t TO, const float * tvec, robj * out, const float * G, int64_t TA,
-                            const uint8_t * mask, const float * omaxp, const float * omaxn, const double * osq,
-                            const int * rowmap, int64_t row0);
+                            const uint8_t * mask, const float * omaxp, const float * omaxn, const double * osq, const double * osum,
+                            const double * ocount, float * seed, int write_seed, const int * rowmap, int64_t row0);
 __global__ void k_tilt_weights(const float * D, int64_t T, int64_t TO, const robj * O, float * W1, float * W2, int64_t stride, int64_t first);
+__global__ void k_repair_objective(const float * D, int64_t T, int64_t TO, const float * bounds, robj * out,
+                                  const float * omaxp, const float * omaxn, const double * osq, const int * rows, int64_t row0);
+__global__ void k_repair_weights(const float * D, int64_t T, int64_t TO, const float * bounds, const int * rows,
+                                float * W1, float * W2, int64_t stride, int64_t first, float energy_weight);
 template <int NT>
-__global__ void k_out_stats(const float * G, int64_t TA, const uint8_t * mask, float * omaxp, float * omaxn, double * osq);
+__global__ void k_out_stats(const float * G, int64_t TA, const uint8_t * mask, float * omaxp, float * omaxn, double * osq, double * osum, double * ocount);
 template <int NT>
 __global__ void k_row_sumsq(const float * D, int64_t T, double * out);
 __global__ void k_sigma(const double * s2, float * t, int64_t R, double T);
@@ -118,9 +127,9 @@ __global__ void k_grid_j_jmoves(const int * rows, int nr, int n, oq_fmt F, const
 
 // ---- tail.cu
 __global__ void k_j_maxgain(const int * rows, int nr, int n, oq_fmt F, const float * GJ, const float * HJ, const uint8_t * Q,
-                            const uint8_t * LS, const __half * Dh, unsigned * maxgain);
+                            const uint8_t * LS, const __half * Dh, unsigned * maxgain, bool repair);
 __global__ void k_j_moves(const int * rows, int nr, int n, oq_fmt F, const float * GJ, const float * HJ, const float * thr,
-                          const unsigned * maxgain, uint8_t * Q, const uint8_t * LS, const __half * Dh, const int * active = nullptr);
+                          const unsigned * maxgain, uint8_t * Q, const uint8_t * LS, const __half * Dh, bool repair, const int * active = nullptr);
 __global__ void k_restore_j_rows(const int * rows, int n, int nsb, bool grid, stp dst, stp src);
 
 // ---- pull.cu

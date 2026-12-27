@@ -8,18 +8,14 @@
 
 namespace oqe {
 
-// ---------------------------------------------------------------- kappa2 descent: one block per row
-//
-// f(e) = e' G e + 2 v' e up to a constant, g = G e + v; a code move of element l by dq changes e_l by
-// delta = d_eff dq and f by 2 delta g_l + delta^2 G_ll; a multiplier move of sub-block j changes its 32 errors by
-// d_blk q_l (ls) or -dmin_blk (lm); a fp16 step of the super-block scale or min changes its 256 errors.
-// Moves are taken steepest first (the best of all candidates of the row) until none improves f.
-
+// ---------------------------------------------------------------- the block descent of kappa2
 
 // BEGIN mathematical exposition (OptiQ-RG-1.0, Section 3, copyright 2026 Ivan K).
-// Block coordinate descent of f(e) = e'Ge + 2v'e on a gradient that is given, not maintained: g = Ge + v at the state the iteration starts from comes from the
+// f(e) = e' G e + 2 v' e up to a constant, g = G e + v; a code move of element l by dq changes e_l by delta = d_eff dq and f by 2 delta g_l + delta^2 G_ll;
+// a multiplier move of sub-block j changes its SB errors by d_blk q_l (ls) or -dmin_blk (lm); a fp16 step of the super-block scale or min changes its QK errors.
+// Block coordinate descent of f on a gradient that is given, not maintained: g = Ge + v at the state the iteration starts from comes from the
 // adjoint products (vjp_g), so no Gram matrix is read per move. The sub-blocks (SB weights, one multiplier) of a row are then independent problems as soon
-// as their coupling is left to the next iteration: inside a sub-block the moves are those of k_k2_descent (a code step, a multiplier line) and g stays exact for
+// as their coupling is left to the next iteration: inside a sub-block the moves are a code step and a multiplier line, and g stays exact for
 // the weights of the block through the diagonal block Gs of the Gram matrix (the mix of the lag matrices of the taps of the row, or the Gram matrix itself);
 // the sub-blocks of all rows run at once, one warp each. The caller verifies every iteration on the exact output error and halves the share of blocks
 // that move (rowP: only the blocks with (j + iteration) % P == 0) for the rows that got worse.
@@ -392,7 +388,7 @@ __global__ void k_bd_proxy_gradient(float * dst, const float * product, const fl
     dst[j] = anchor_g[j] + mix * product[i] + (1 - mix) * diagonal[col] * delta[i];
 }
 
-// The reference-energy term of the legacy descent's numerical tolerance.
+// The energy term of the numerical tolerance of a row: 1e-9 of sum_l G_ll x_l^2 over the weights of the row.
 __global__ void k_bd_energy_floor(int n, int qk, const float * X, const float * Gb, size_t stride, const float * wmix,
                                   int pairs, float * floor) {
     constexpr int NT = 128;
@@ -413,8 +409,8 @@ __global__ void k_bd_energy_floor(int n, int qk, const float * X, const float * 
     if (threadIdx.x == 0) floor[row] = 1e-9f * energy;
 }
 
-// Restore the uncancelled energy term used by the sequential tolerance.
-// With a strong pull, the net kappa2 can be small relative to its two terms.
+// The tolerance of a row, below which a gain is no gain: 1e-7 of the sum of the absolute values of the terms of f (e (g - v) and 2 e v, uncancelled: with a strong
+// pull the net kappa2 can be small relative to them), plus the energy floor above.
 __global__ void k_bd_tolerance(int n, oq_fmt F, const float * X, const float * grad, const float * offset,
                                 const float * floor, const int * rows, stp S, float * tol) {
     constexpr int NT = 128;

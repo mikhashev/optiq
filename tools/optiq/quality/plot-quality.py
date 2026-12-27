@@ -370,7 +370,7 @@ def render(models, output):
         text(x, panel_top + inset + 0.13, title, fontsize=16, weight="bold", va="center")
         per, per_name = 1.0, ""
         if key == "onpath" and all(key in m.values for m in models):
-            # the chance of a whole answer is tiny: it is counted per a million, a billion, ... answers, the first that makes the best one 1 or more
+            # the chance of a whole answer is tiny: it is counted per a thousand, a million, ... answers, the first that makes the best one 1 or more
             best = max(m.values[key] for m in models)
             per, per_name = next(((f, n_) for f, n_ in ((1e3, "thousand"), (1e6, "million"), (1e9, "billion"), (1e12, "trillion"), (1e15, "quadrillion"))
                                   if best * f >= 1), (1e18, "quintillion"))

@@ -39,7 +39,7 @@ __global__ void k_pull_ray_masked(const float * Q, float * U, const float * tail
         if (bos) { c2 += over; c3 += !over; }
         else c1 += masked;
     }
-    __shared__ double dots[4], norms[4];
+    __shared__ double dots[OQ_RAY_NT / 32], norms[OQ_RAY_NT / 32];
     __shared__ float alpha;
     __shared__ int changed;
     __syncthreads();
@@ -60,7 +60,7 @@ __global__ void k_pull_ray_masked(const float * Q, float * U, const float * tail
         __syncthreads();
         if (threadIdx.x == 0) {
             dot = norm = 0;
-            for (int k = 0; k < 4; ++k) { dot += dots[k]; norm += norms[k]; }
+            for (int k = 0; k < OQ_RAY_NT / 32; ++k) { dot += dots[k]; norm += norms[k]; }
             // Preserve the original BF16-output target when a positive ray
             // solution is unavailable. Orthogonality is promised only for
             // the nondegenerate, positive solution, not this explicit fallback.
@@ -90,7 +90,7 @@ __global__ void k_pull_ray_masked(const float * Q, float * U, const float * tail
 // Sum the unweighted pull energy, then weight U for A' (c U). Each row's
 // token tiles are submitted in order on the same stream.
 __global__ void k_pull_ray_stats(float * U, int64_t count, int64_t first, const float * coeff, double * sum) {
-    __shared__ double sh[256];
+    __shared__ double sh[OQ_RAY_STATS_NT];
     double s = 0;
     for (int64_t t = threadIdx.x; t < count; t += blockDim.x) {
         float & u = U[(size_t) blockIdx.x * count + t];
@@ -98,7 +98,7 @@ __global__ void k_pull_ray_stats(float * U, int64_t count, int64_t first, const 
         if (coeff) u *= coeff[first + t];
     }
     sh[threadIdx.x] = s; __syncthreads();
-    for (int k = 128; k; k >>= 1) {
+    for (int k = OQ_RAY_STATS_NT / 2; k; k >>= 1) {
         if (threadIdx.x < k) sh[threadIdx.x] += sh[threadIdx.x + k];
         __syncthreads();
     }
@@ -134,10 +134,12 @@ __global__ void k_add_drift(float * D, const uint16_t * S, int64_t T, int64_t rc
     }
 }
 
+// BEGIN mathematical exposition (OptiQ-RG-1.0, Section 3, copyright 2026 Ivan K).
 // The pull to the vanilla output enters the energy of a row and not its tail. With u the part of the output error that the upstream put on the
 // tokens (c W Ad') and D the error of the tensor itself, the energy of the whole is  mean (D + u)^2 = mean D^2 + 2 e . v + mean u^2,  v = the linear
 // term the descent already has (v = (c A)' u / TO): the objective of a row is evaluated on D alone (the tail, J, the broken tokens: what the rounding
 // of this tensor does) and this adds the rest to its k2. E: the error rows of the launch, [rc][n]; u2: the sum of u^2 of every row of the slice
+// END mathematical exposition.
 __global__ void k_pull_k2(const float * E, int n, const float * V, const int * rowmap, int64_t row0, const double * u2, int64_t TO, robj * out) {
     __shared__ double sh[32];
     const int row = rowmap ? rowmap[blockIdx.x] : (int) (row0 + blockIdx.x);

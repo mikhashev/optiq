@@ -114,8 +114,8 @@ inline void optiq_parallel_copy(void * dst, const void * src, size_t bytes) {
 }
 
 // No value-initialization pass over large staging buffers before their actual copy. Big arrays are recycled: a fresh
-// allocation is page-faulted on first touch (1.9 GiB/s on a virtual machine, 35 GB per stage of carried stream), a recycled
-// one is already mapped (15 GiB/s). The free list is short, so it holds a few batches at most.
+// allocation is page-faulted on first touch (slow on a virtual machine, and a stage copies the whole carried stream), a recycled
+// one is already mapped. The free list is short, so it holds a few batches at most.
 namespace optiq_array_pool_detail {
 struct entry { void * p; size_t bytes; };
 struct holder {

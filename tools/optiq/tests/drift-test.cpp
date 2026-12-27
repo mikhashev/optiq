@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: LicenseRef-OptiQ-Restricted-1.0
 // See the repository LICENSING.md for mathematical and third-party material.
 
-#include "../stage/optiq-drift.h"
+#include "../stage/capture/optiq-drift.h"
 #include <stdexcept>
 #include <sstream>
 #include <iostream>

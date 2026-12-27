@@ -14,17 +14,17 @@ against the empirical distribution of the output error over a sample set of toke
 GGUF, the size of the stock quantization with the same recipe.
 
 **Searched formats:** `Q2_K`–`Q6_K`, `q4_0`, `q4_1`, `q5_0`, `q5_1`, `q8_0`,
-`IQ2_XXS`, `IQ2_XS`, `IQ2_S`, `IQ3_XXS`, `IQ3_S`, `IQ4_NL`, `IQ4_XS` and `MXFP4` ([details](#supported-formats)).
+`IQ2_XXS`, `IQ2_XS`, `IQ2_S`, `IQ3_XXS`, `IQ3_S`, `IQ4_NL`, `IQ4_XS`, `MXFP4`, `TQ1_0` and `TQ2_0` ([details](#supported-formats)).
 Only staged layer tensors are searched. Unsearched tensors follow the recipe's stock or keep policy, and unsearched
 tensors that are already quantized are copied from the source GGUF.
 Routers are searched in their own stages before expert inputs are captured.
 
 > [!IMPORTANT]
 > **A tensor that takes long to heal: stop the run, give it more bits in that layer, resume.**
-> The log shows it: a stage sits on one tensor for many minutes and the broken rows hardly move between the passes (`member broken rows 7838 -> 7835`, 1438 s).
+> The log shows it: a stage sits on one tensor for many minutes and the broken rows hardly move between the passes (`member broken rows A -> B` with B close to A).
 > The type cannot hold some token under the bound of the tail (outlier activations), and the search cannot add precision the format does not have.
 >
-> 1. Raise the type of that tensor in that layer in the recipe: `ffn_down_exps` q6_K to q8_0 costs 62 MiB a layer in Qwen4-35B-A3B; if q8_0 does not converge either, keep it in bf16 (`type: bf16, method: plain`).
+> 1. Raise the type of that tensor in that layer in the recipe: `ffn_down_exps` q6_K to q8_0, for example; if q8_0 does not converge either, keep it in bf16 (`type: bf16, method: plain`).
 > 2. Move the rows of that layer and of the later ones out of the output directory.
 > 3. Resume with `--ol-from N --ol-load-rows <dir> --ol-recipe <edited recipe>` and export with the same recipe.
 
@@ -74,9 +74,9 @@ row on token $`t`$ is
 D_t = c_t \, a_t^{\top} e \; (+ R_t)
 ```
 
-where $`R_t`$ is the error that the *other* members of an output group put on the same output (see
-[below](#output-groups-the-moe-down-projection)); it also contains reference and residual corrections when a group uses pull.
-For a single tensor $`R_t = 0`$ in J; its reference pull enters only the secondary energy.
+where $`R_t`$ is the error that the rounding of the *other* members of an output group puts on the same output (see
+[below](#output-groups-the-moe-down-projection)). For a single tensor $`R_t = 0`$ in J. A reference pull, of a single tensor or of a group,
+enters only the secondary energy.
 
 Two quantities of the vector $`D = (D_1, \dots, D_{T_O})`$ over the $`T_O`$ tokens of the output are used.
 For a dense tensor with paired inputs, the secondary energy uses $`D+u`$, where the clipped reference pull
@@ -129,7 +129,9 @@ J = \ln\left(e^{J_{+}} + e^{J_{-}}\right).
 $`J`$ is the saddle-point (large-deviation) estimate of $`\ln P(\lvert D\rvert > t_r)`$, $`\ln P_{\pm} \approx K_{\pm}(s^{*}) - s^{*} t_r`$,
 computed on the actual token distribution: no Gaussian assumption, no independence between channels. If no token reaches $`t_r`$ then $`J = -\infty`$ (the row is not broken);
 if the mean of the tilted distribution is already above $`t_r`$ at $`s = 0`$ the side contributes $`0`$. The two saddle
-points are found per row by safeguarded Newton iterations on the GPU, with sums in compensated (two-float) arithmetic.
+points are found per row by safeguarded Newton iterations on the GPU, with sums in compensated (two-float) arithmetic, both sides in one pass
+over the tokens and from the saddle points the row had at its previous evaluation ($`K'`$ increases with $`s`$, so the root does not depend on
+the start: about 1.2 passes a solve instead of 10).
 
 **Why this and not a mean error.** A single token whose error is as large as the signal can send the whole generated
 trajectory away from the bf16 one, so what has to be protected is the worst tokens over the whole vocabulary, not the
@@ -165,7 +167,7 @@ square, which is its Gaussian maximum-likelihood scale) therefore optimises a qu
 the saddle-point form, the loss of a sub-block is $`-\sum_l \ln(1 - \hat s^2 w_l e_l^2/2)`$ and reduces to
 $`\tfrac{\hat s^2}{2}\sum_l w_l e_l^2`$, the mean squared error, only when $`\hat s\, b_l`$ is small.
 
-On measured layer errors the Gaussian of the same RMS misses the tail by factors from 10 to $`10^{12}`$. Inside one output
+Inside one output
 vector the bulk of the error is Gaussian; the tail comes from the scale varying between tokens and from rare single
 elements, which is why no fixed parametric family fits and the engine uses the empirical $`K`$ (next subsection).
 
@@ -214,7 +216,7 @@ valid range. Three kinds of directions, tried in this order:
 | 2 | multiplier $`\ell_j`$ or $`m_j`$ by an integer | $`d\,(q_i - o_q)`$ for $`\ell_j`$; $`-d_{\min}`$ for $`m_j`$ | sub-block | $`G_{jj}`$ ($`S \times S`$) |
 | 3 | $`d`$ or $`d_{\min}`$ to the best fp16 | $`(\ell_j - o_s)(q_i - o_q)`$ for $`d`$; $`-m_j`$ for $`d_{\min}`$ | super-block | $`G_{bb}`$ ($`256 \times 256`$) |
 
-Phase 2 runs one search for K, legacy, IQ and MXFP4 weights. If $`B`$ maps a row's weight error to the output tokens,
+Phase 2 runs one search for K, legacy, IQ, MXFP4 and TQ weights. If $`B`$ maps a row's weight error to the output tokens,
 the engine obtains the current gradient by applying its adjoint to the output error and adding the clipped dense pull
 when present. Each block proposes moves using its own curvature block of $`B^\top B/T_O`$. The full Gram is unnecessary.
 The grid formats keep their existing enumeration of codebook entries, valid sign moves and joint multiplier changes
@@ -278,14 +280,42 @@ D_{r,t} = \sum_{k \in \text{members}} c_{k,t}\; a_{k,t}^{\top} e_{k,r}
 
 with the actual router weights and shared-expert gate as $`c_{k,t}`$. The architecture's group stage
 (`ffn_down_exps`, optionally with `ffn_down_shexp`) treats all routed and compatible shared experts as one **output group**.
-With a reference, D also includes the difference of original-weight outputs on Aq and Av, each with its own routing,
-plus residual drift in writer units. First positions retain only quantization error:
 
-- $`D`$ (rows $`\times`$ all tokens) lives on the GPU for the whole stage.
+With a reference the group also has a **pull** $`P_{r,t}`$: the difference of the original-weight outputs on Aq and Av, each with its own
+routing, plus residual drift in writer units, zero on the first position of a sequence. It is what the output already is from the
+vanilla one before any member is rounded. As for a single tensor, the tail $`J`$, the broken tokens and the bound $`t_r`$ are those
+of $`D`$, the error of the rounding of the members, and the pull enters only the energy,
+
+```math
+\kappa_2 = \frac{1}{T_O}\sum_t \bigl(D_t + \tilde P_t\bigr)^2, \qquad \tilde P_t = P_t \ \text{if}\ \lvert P_t\rvert \le t_r,\ \text{else}\ 0 .
+```
+
+A token whose pull alone is beyond $`t_r`$ is not pulled: the rounding of the down projection does not take back an offset as large as
+its signal. A group whose $`J`$ also held the pull spent its search on such tokens (the drift of the stream, a changed routing) and
+paid in the energy of all others: its $`\kappa_2`$ ended above its start and the stream after the layer was farther from the vanilla one than with
+the pull in the energy only, in several times the time.
+
+- $`D`$ (rows $`\times`$ all tokens, fp32) lives on the GPU for the whole stage. $`P`$ does not: it enters the energy only,
+
+  ```math
+  \sum_t (D_t + \tilde P_t)^2 = \sum_t D_t^2 + 2 \sum_{k} T_O\, e_k^{\top} v_k + \sum_t \tilde P_t^2, \qquad v_k = \frac{1}{T_O}\sum_t c_{k,t}\, a_{k,t}\, \tilde P_{t},
+  ```
+
+  so a member needs only its vector $`v_k`$ (one adjoint product of the clipped pull, $`n`$ numbers a row), the sum of $`\tilde P^2`$ and
+  the part of $`\sum_t D_t \tilde P_t`$ that the other members hold. The memory of a group stays that of $`D`$ and does not grow with the pull.
 - A member is taken out of the group, searched against the rest of the group ($`R_t`$ above), and put back. The host
   never sees $`D`$.
-- The group is first built from the imatrix-path quantization of every member. Then two sweeps, shared expert first,
-  then the experts in reverse index order. K/legacy members compare current and plain starts; IQ members use current rows only.
+- With a reference the group is built in four passes over the members in one buffer: minus the vanilla output (its RMS per row is
+  $`t_r`$), then the bf16 members on the quantized inputs and the drift, which make $`P`$ (clipped at $`t_r`$ in place), then the adjoint
+  product of $`\tilde P`$ for every member ($`v_k`$), and, after the buffer is cleared, the imatrix-path quantization of every member, which
+  makes $`D`$. After a sweep the output against the vanilla one (for the log) is made in the same buffer again, and $`D`$ rebuilt.
+  Then two sweeps, shared expert first, then the experts in reverse index order. K/legacy members compare current and plain starts;
+  IQ members use current rows only.
+- **A row leaves a member's search early.** The descent only goes down. What a row can still gain is the energy $`m`$ of the rest of its way to the
+  minimum of the quadratic, and the gain of a state over the $`T_O`$ tokens of the sample has the standard error $`2\sqrt{f m / T_O}`$ (with the kurtosis
+  of $`D`$ over the tokens about 4, 3 for a Gaussian), so a rest $`R \le 4 f / T_O`$ cannot be told from the noise of the sample. $`R`$ is
+  estimated from the gains of the last two windows of 8 iterations (a cycle of the move tiers), $`G_k\rho/(1-\rho)`$ with $`\rho = G_k / G_{k-1} < 1`$.
+  This is an estimate, not a bound (the gains of a quadratic decay ever more slowly). A row whose gains do not decay is never stopped.
 - While one member is searched only its own $`T`$ tokens change. What the others put on the remaining tokens is constant,
   so its maximum, minimum and sum of squares are computed once; the objective of a candidate reads the $`T`$ slice
   tokens and the full token set is read only by rows whose error reaches the size of the output.
@@ -295,6 +325,12 @@ plus residual drift in writer units. First positions retain only quantization er
 value: the relative difference is $`10^{-14}`$ in the runs of [docs/verification.md](docs/verification.md).
 
 <!-- END mathematical exposition. -->
+
+**Rows that end broken.** In a model with few experts many rows of the down group can end with a token above $`t_r`$. Their peak is a token whose set of experts changed
+between the quantized and the bf16 run: the expert that dropped out is as large as the output of such a token, and no rounding of the other members takes it back (a pull held
+whole on those tokens raised $`\kappa_2`$ and the drift of the stream several times over). The router stays f32, so what changes is its input, the stream, and the share of changed
+sets follows the drift of the stream at the router input. In the first layer it all comes from the rounding of the attention outputs, and it falls with the type of `attn_output`
+(q4_K, q6_K, q8_0), so the lever is the type of `attn_output` in the recipe. The count of broken rows on the tokens with the same set of experts is the one that measures the rounding.
 
 ## The pipeline
 
@@ -333,7 +369,7 @@ The full description, per-model notes and how to add an architecture are in [doc
 ## Engine implementation
 
 The descent proposes moves in parallel over the blocks of each row and recomputes the gradient with the adjoint of the output operator.
-Each worker thread has its own stream and cuBLAS handle, with stream-ordered memory; MoE groups are sharded over GPUs in two build passes and two search sweeps.
+Each worker thread has its own stream and cuBLAS handle, with stream-ordered memory; MoE groups are sharded over GPUs in two build passes (four with a reference) and two search sweeps.
 The default path builds only local curvature blocks in fp32 with cuBLAS.
 The RAM budget offloads to file mappings, while transfers use pinned buffers and DMA.
 
@@ -341,8 +377,7 @@ Details: [docs/engine.md](docs/engine.md), [memory and transfers](docs/engine.md
 
 ## Performance
 
-Historical benchmarks give per-stage capture and search times for Qwen4-35B-A3B on two GPUs, alongside comparisons of quantization types.
-These historical measurements do not predict the current search time or quality.
+Per-stage capture and search times for Qwen4-35B-A3B on two GPUs and the time of a layer by quantization type.
 
 Details: [docs/performance.md](docs/performance.md).
 
@@ -381,6 +416,48 @@ IQ formats have dedicated moves:
 | IQ3_S | 256 | 32 | 4-weight codebook entries; free signs |
 
 MXFP4 uses one shared E8M0 power-of-two scale per block of 32 E2M1 values.
+
+**Ternary types.** TQ1_0 and TQ2_0 store a trit per weight, $`\hat w_i = d\,(q_i - 1)`$ with $`q_i \in \{0, 1, 2\}`$ and one fp16 scale $`d`$ per block of 256 weights.
+The two differ only in the packing:
+
+| type | block | bytes | code $`q`$ | $`o_q`$ | scale | packing |
+|---|---:|---:|---|---:|---|---|
+| TQ1_0 | 256 | 54 | 0..2 | 1 | $`d`$ | five trits to a byte: 32 bytes for weights 0..159, 16 bytes for 160..239, and 4 bytes of four trits (kept shifted up by one trit) for 240..255 |
+| TQ2_0 | 256 | 66 | 0..2 | 1 | $`d`$ | two bits to a weight; ggml reads the code 3 as $`2d`$, it is never written |
+
+The engine sees them as sub-blocks of 32 with the constant multiplier 1, so the search has no multiplier moves (as for the legacy types), only the code
+move $`q_i \pm 1`$ (from $`-d`$ to $`+d`$ takes two moves, through $`0`$) and the line search of $`d`$ over the super-block; the rows, the tail objective, the
+pull and the output groups are the same as for the other formats. A direct move from $`-1`$ to $`+1`$ made the tail worse and is not there.
+
+<!-- BEGIN mathematical exposition (OptiQ-RG-1.0, Section 3, copyright 2026 Ivan K). -->
+
+**Start.** ggml's quantizer takes $`d = \max\lvert x\rvert`$, rounds, and reads no importance. With the importance $`w_i`$ of the weights (the diagonal of $`E\,a a^\top`$ of the
+inputs, the imatrix or the second moments of the captures) the best block is the exact minimum of
+
+```math
+\sum_i w_i\,(x_i - d\,t_i)^2 \qquad \text{over } d \text{ and } t_i \in \{-1, 0, 1\}.
+```
+
+For a given $`d`$ the best trits are $`\mathrm{sign}(x_i)\,[\lvert x_i\rvert > d/2]`$, whose support is the $`k`$ weights of largest $`\lvert x\rvert`$ for some $`k`$. For such a support with
+$`A = \sum w\lvert x\rvert`$ and $`B = \sum w`$ the gain over the zero block is $`2Ad - Bd^2`$, largest at $`d = A/B`$ (the nearest finite fp16 value, both neighbours of the
+rounding are compared). The $`256`$ supports are compared by their gain in one pass over the weights sorted by $`\lvert x\rvert`$ and the best one wins. A block of zero
+importance uses equal weights. As for the K types, the search compares this start with ggml's plain one by the order of J and $`\kappa_2`$.
+
+<!-- END mathematical exposition. -->
+
+**Hard-Concrete refit (`OPTIQ_TQ_HC`, 16 steps by default, 0: none).** After the descent the trits of a row are refitted by gradient on the exact output: every weight $`i`$ gets a gate
+$`z_i = \mathrm{clip}(1.2\,\sigma(s(\ell_i + \ln u - \ln(1-u))) - 0.1,\,0,\,1)`$ (Louizos et al., arXiv:1712.01312; $`s = 1.5`$, $`u`$ a uniform draw from the weight and the step), a gated weight is
+$`d\,\epsilon_i z_i`$ with $`\epsilon_i`$ the sign of the searched trit (the sign of $`x_i`$ for a zero one), and the logits $`\ell_i`$ follow the gradient of half the output energy (the same linear operators, with the clipped pull of the
+slice) by RMS-normalised momentum. After the steps a trit is hardened to $`0`$ where $`\ell_i \le 0`$. The scales stay those of the search, and a row takes the hardened candidate only when its
+exact objective (J, then $`\kappa_2`$) is better, so the refit cannot make a row worse.
+
+**Recipe.** The type of a tensor is `tq1_0` or `tq2_0` (also `--ol-type`), with `method: optiq`:
+
+```yaml
+  - {name: blk.3.ffn_up.weight, type: tq2_0, method: optiq}
+```
+
+The layer driver rebuilds the graph when a tensor changes to or from a ternary type, because the matmuls of these types can run on the CPU.
 
 `optiq-fmt-test` checks all supported layouts against ggml: byte-exact unpack/repack and independently decoded values.
 
@@ -540,6 +617,13 @@ optiq-stage --model ... --layer 0 --out out --baseline plain|imat [--imatrix ima
 
 **Environment**
 
+How a knob is read (`tools/optiq/stage/util/optiq-env.h`): a switch takes `0`/`false`/`no`/`off` or `1`/`true`/`yes`/`on` (unset or empty: its
+default; `=0` no longer switches a switch on). A number is a whole number inside the range of the knob; one that is not (`abc`, `3x`,
+out of range) is not taken: the run says so on stderr once and uses the default. A knob that cannot apply to the run (`OPTIQ_J_EXACT`
+off the grid formats, `OPTIQ_BD_LOCAL` on grid formats, `OPTIQ_FOLD_SKETCH` without the folded search, `OPTIQ_TQ_HC` off ternary
+formats, `OPTIQ_GROUP_TAIL_SWEEPS` without a reference) says that it has no effect. `OPTIQ_RAM_MB`, `OPTIQ_COPY_THREADS`,
+`OPTIQ_TAP_GRAM` and `OPTIQ_STREAM` check their values themselves.
+
 **Search and stages**
 
 | variable | effect |
@@ -551,6 +635,7 @@ optiq-stage --model ... --layer 0 --out out --baseline plain|imat [--imatrix ima
 | `OPTIQ_GROUP_WORKERS` | MoE group: row shards of the MoE group that run at the same time on a device (default 2; 1: one shard per device and one engine call at a time; every shard gathers and uploads its own copy of a member, so the group builds slower) |
 | `OPTIQ_J_STALL` | phase 1 stops when the count of broken rows has not reached a new minimum in this many iterations in a row (default 4, 0 never) |
 | `OPTIQ_J_EXACT` | the grid I-quants: every unit takes the candidate with the lowest exact bound of J over the real tokens among the three best of the model (a second pass over A per batch) instead of the best of the model |
+| `OPTIQ_ACT_FACTOR` | `1`: the rows of a gate or an up are scored at the output of the activation, [the factor of a row](docs/engine.md#the-factor-of-a-row-after-an-activation-optiq_factor) (off by default: it lowers the output error of the block at a multiple of the time of those stages) |
 | `OPTIQ_SEQ_SEARCH` | phase 1 line search: evaluate probes individually instead of sharing a pass over A within each packet |
 | `OPTIQ_PROGRESS` | `silent` (default) shows summaries and progress bars, `full` adds engine progress and memory details, `verbose` adds per-slice diagnostics. Set with `--ol-progress` on `optiq-layer` or `--progress` on `optiq-stage`; `0` disables the bars. MoE and GDP show reference, starts, and both search sweeps. `med\|D\|/t` is the median of the per-row token peaks shown by `max\|D\|/t` |
 | `OPTIQ_COLOR` | log colors in the logo palette: by default only on a terminal (`NO_COLOR` or `TERM=dumb` turn them off); `always`/`1` forces them, `never`/`0` disables them |
@@ -575,7 +660,7 @@ optiq-stage --model ... --layer 0 --out out --baseline plain|imat [--imatrix ima
 | `OPTIQ_RESIDENT_MARGIN_MB` | free GPU memory to leave when placing layer weights (default 1024 MiB) |
 | `OPTIQ_A16` | set to `0` to keep dense search inputs in FP32 where the layer driver would use BF16 |
 | `OPTIQ_TF32` | set to `1` to enable TF32 for the engine's FP32 GEMMs on supported GPUs. This can change the searched rows |
-| `OPTIQ_STREAM` | `1` forces tiled activation transfers, `0` the resident path; unset: automatic |
+| `OPTIQ_STREAM` | `1` forces tiled activation transfers, `0` the resident path; unset: automatic. Any value, `0` too, also turns the folded search off (it needs the resident path chosen by the engine) |
 | `OPTIQ_NO_PIN` | do not register big activation matrices with the driver (staging copy instead) |
 | `OPTIQ_HUGEPAGES` | 2 MiB pages for the big RAM blocks (off by default: with the memory full of page cache every fault compacts it and the capture slows down) |
 
@@ -592,16 +677,25 @@ optiq-stage --model ... --layer 0 --out out --baseline plain|imat [--imatrix ima
 | variable | effect |
 |---|---|
 | `OPTIQ_ROWS` | debug: only the first rows of non-expert tensors |
-| `OPTIQ_J_ALLROWS` | MoE group: set, phase 1 searches every broken row of a member (the earlier path) instead of the rows with a violating token in the slice of the member |
-| `OPTIQ_SEQ_DESCENT` | select the legacy full-Gram descent for comparisons |
+| `OPTIQ_GROUP_TAIL_SWEEPS` | MoE group with a reference: 1–4 repair sweeps after the two searches (default 0). They work on the whole output error and lower the squared excess of $`\lvert D\rvert`$ over $`t_r`$ without raising the energy or the peak of a row. The rows that stay over $`t_r`$ are broken by tokens whose set of experts changed, which no rounding of the members takes back |
 | `OPTIQ_BD_ITERS` | maximum number of block-search iterations per slice (default 600) |
-| `OPTIQ_MAXMOVES` | stop a row after this many accepted block moves in the VJP search, or cap moves per pass in the sequential search |
-| `OPTIQ_VERBOSE` | legacy switch for verbose output when no progress mode is selected |
+| `OPTIQ_MAXMOVES` | stop a row after this many accepted block moves in the block search |
 | `OPTIQ_CHECK` | verify the output group against the engine's $`\kappa_2`$ |
 | `OPTIQ_PROFILE` | host-side phase times (capture, worker phases) |
-| `OPTIQ_PROF` | in-kernel `clock64` split of a move: tier 1, 2, 3, apply |
-| `OPTIQ_PLAIN_KERNEL` | with `OPTIQ_SEQ_DESCENT`, use the plain descent kernel instead of the register kernel |
-| `OPTIQ_PLAIN_MODE` | with `OPTIQ_SEQ_DESCENT`, select shared-memory placement in the plain kernel: 0 keeps g, e and the block sums, 1 keeps g and e, 2 keeps g only, 3 uses global memory |
+| `OPTIQ_FOLDED` | `0`: no folded search (the exact output check on every iteration); default: the folded search for a slice of at least `OPTIQ_FOLDED_MIN` tokens |
+| `OPTIQ_FOLDED_MIN` | the fewest tokens of a slice for the folded search (default 16384) |
+| `OPTIQ_FOLDED_GROUP` | `0`: no folded search for the members of an output group (the folded search alone ends above the exact one on the synthetic group of the engine test, and close to it with the exact polish) |
+| `OPTIQ_FOLD_SKETCH` | `1`: the folded search takes the random sketch of its curvature instead of the exact Gram matrix (which it takes when $`n^2`$ floats fit a sixth of the budget) |
+| `OPTIQ_BD_LOCAL` | most local moves of a sub-block in one iteration of the block search (default 48; scalar formats only, the grid formats move units) |
+| `OPTIQ_TQ_HC` | TQ1_0 and TQ2_0: the number of Hard-Concrete steps of the refit of the trits after the descent (0..256, default 16; 0: none); see [Supported formats](#supported-formats) |
+| `OPTIQ_PAIR_TOKENS` | test hook: the most tokens of one piece of the curvature of the rows with a factor (default: what fits 64 MiB), so that a small slice runs in many pieces |
+| `OPTIQ_BENCH_SEARCH` | test hook: `optiq-engine-test` also runs the groups of the size of a member of a real MoE (slow on a small GPU) |
+| `OPTIQ_BD_POLISH` | iterations of the exact polish after a folded search (default 16; 0 with the exact Gram, whose model is the objective itself) |
+| `OPTIQ_TAP_GRAM` | tensors with a convolution: `full` (default, the stack of one matrix per pair of taps) or `lag` (one per lag, the token factor taken as stationary) |
+| `OPTIQ_GDP_WORKERS` | worker threads per device for the values of a gated delta product (default 4, at most 8) |
+| `OPTIQ_NO_PREFETCH` | read by the model loader: `1` (what `optiq-layer` sets unless it is set) faults the weights in as the graph touches them, `0` populates the whole file up front |
+| `OPTIQ_DEBUG_ALLOC` | debug: every device allocation of 16 MiB or more, and the live ones when the workspace budget is exceeded |
+| `OPTIQ_TEST_OOM_ATTEMPTS` | test hook: the first attempts of an engine call fail as if the device had no memory |
 
 Residency of the activations, the batch of output rows and the shard layout follow from the free GPU memory at the time of the
 call; the log says which (`resident` or `double-buffered`, rows of D, input scans per evaluation, `pinned` or `cannot pin`).
@@ -716,8 +810,8 @@ llama-perplexity -m out.gguf        -f pansophia-heldout.txt -c 512 -ngl 99 --ch
 | path | contents |
 |---|---|
 | `ggml/`, `src/`, `common/`, `vendor/`, … | trimmed llama.cpp: ggml (core, CPU, CUDA), libllama, common, vendor; the tools `quantize`, `imatrix`, `perplexity`, `gguf-split`, `llama-bench`, `mtmd` (multimodal) and `server` (`llama-server`, with its chat UI in `ui/`) |
-| `tools/optiq/stage` | `engine/*.cu` (the GPU search, by topic: `run.cu` is one call, `descent.cu` the block descent, `grid.cu` the I-quant codebooks, `group.cu` output groups), `optiq-fmt.h` / `optiq-iqgrid.h` (K, legacy and IQ block layouts), `optiq-stage.cpp` (per-stage driver, output groups, prefetch), `optiq-fmt-test` |
-| `tools/optiq/layer` | `optiq-layer`: capture, stage order, carried stream, swap into the model |
+| `tools/optiq/stage` | `engine/*.cu` (the GPU search, by topic: `run.cu` is one call, `descent.cu` the block descent, `grid.cu` the I-quant codebooks, `group.cu` output groups); `driver/` (the stage driver behind `optiq-stage`, one file per topic: weights, dumps, prefetch, the vanilla reference and drift, starts, slices, the plain, group and gated-delta-product stages); `format/` (`optiq-fmt.h` / `optiq-iqgrid.h`: K, legacy, IQ, MXFP4 and ternary block layouts, and `optiq-fmt-test`); `memory/` (the RAM budget, copy workers, device pool); `capture/` (the capture queue, its layout, the vanilla reference pairing, drift); `geometry/` (the pull of the writers: convolution fold, residual, ray geometry, tap stack); `util/` (environment, log, progress) |
+| `tools/optiq/layer` | `optiq-layer`: `sweep.cpp` (the layers one after the other, the carried stream, the swap into the model), `capture.cpp` / `dump.cpp` / `observer.cpp` (the state of a capture and the callback of the graph), `residency.cpp` (the layers on the devices), `options.cpp` (command line and recipe), `samples.cpp` (the sample set) |
 | `tools/optiq/recipe` | `recipe-yaml.h`: the YAML recipe, read by `llama-quantize` and `optiq-layer`; `gguf-to-recipe.py`: the recipe of an already quantized GGUF |
 | `recipes` | sample recipes (the stock `Q4_K_M` of two LFM models, the exact `UD-Q4_K_XL` of LFM2.5-8B-A1B) |
 | `tools/optiq/arch` | architecture stage tables, graph nodes, normalization consumers and state requirements; `registry.cpp` lists the supported GGUF names |
@@ -739,7 +833,7 @@ Details: [docs/upstream-changes.md](docs/upstream-changes.md).
 
 ## Verification
 
-Checks cover quantization layouts, output groups, batched decode, historical real-model runs, and `optiq-quality`.
+Checks cover quantization layouts, output groups, batched decode, real-model runs, and `optiq-quality`.
 
 Details: [docs/verification.md](docs/verification.md).
 

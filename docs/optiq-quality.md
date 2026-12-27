@@ -71,7 +71,7 @@ python3 tools/optiq/quality/plot-quality.py quality.log -o comparison.png
 python3 tools/optiq/quality/plot-quality.py q4.log q8.log -o comparison.png
 ```
 
-The image has six charts: preserved continuations, the chance that a whole answer stays on the path of BF16 (from the answer nats below, per a million, a billion, ... answers),
+The image has six charts: preserved continuations, the chance that a whole answer stays on the path of BF16 (from the answer nats below, per a thousand, a million, ... answers),
 CVaR 10 % and 1 % TV, geomean LDD and confident flips; and a table of sizes and token changes against BF16 (row 00). A bar is the number written next to it, from 0, on a linear axis.
 A bracket is the change of that number against the stock quant of the same format (`OptiQ-AD-Q4_K_M` against `AD-Q4_K_M`): a ratio where higher is better (preserved continuations,
 the chance to stay on the path), a relative change for the others. The arrow in a title says which way is better. The quants are numbered by descending bpw. The logo, the
@@ -97,10 +97,8 @@ distributed. What they leave out is what a quantizer is also judged by: the rare
 the discrete decisions inside the network (which expert, which sign of a gate, which token) that change there, and the tokens the
 text seldom contains.
 
-**They average a heavy tail.** On Qwen4-35B-A3B at 5.4 to 5.7 bits per weight (three files, one of them the stock `AD-Q4_K_M`) the mean
-KL divergence against the bf16 logits is 0.051 to 0.053, the median 0.014 to 0.016 and the 99.9th percentile 1.7 to 2.2. The mean belongs to a
-few positions, and the typical position sits in the noise. Perplexity is worse: the stock `AD-Q4_K_M` (5.47 bpw) and two OptiQ files (5.69 and
-5.43 bpw) have 7.4964, 7.4947 and 7.5023 on WikiText-2 against 7.5013 for bf16, each with an error of 0.052, and that error is not paired.
+**They average a heavy tail.** The mean KL divergence against the bf16 logits belongs to a few positions, and the typical position sits in the noise: the median is a fraction of the mean
+and the 99.9th percentile is tens of times above it. Perplexity is worse: the differences between quantizations of similar size are within the error of the perplexity, and that error is not paired.
 
 **KL divergence is unbounded and teacher-forced.** It grows without limit where the quantized model gives a token the reference
 considers plausible a probability near zero, which measures the tail of the vocabulary and not a decision. And the text is fixed:
@@ -175,7 +173,7 @@ where the reference led by 1 nat or more). The tables have these next to the per
 
 **Answer nats** is that product for a whole answer: the sum of $`-\ln o_t`$ over the positions of an answer, averaged over the answers. $`e^{-x}`$ is the chance
 that the quantized model, coupled with the reference, does not leave its path in the whole answer, so the difference of two files is a ratio of chances
-and not a few percent: 16.96 against 18.94 nats on Qwen4-35B-A3B is an answer that is $`e^{1.98} \approx 7.2`$ times likelier to stay on the path of bf16. Like the perplexity of
+and not a few percent: a difference of 2 nats is an answer about $`e^{2} \approx 7.4`$ times likelier to stay on the path of bf16. Like the perplexity of
 a sequence, it is an exponent of a summed loss, and it is read in the same way, the lower the better, 0 for the reference.
 
 ### LDD
@@ -260,14 +258,12 @@ independent of each other, so the sequences are the unit).
 
 **GiB and bpw.** `llama_model_size` and `8 * llama_model_size / llama_model_n_params`: all tensors, the embeddings included.
 
-With several `-m` the run ends with three tables (the percentages, the geometric means with the answer nats, the flipped tokens) and the count of preserved continuations of every model. This is the first one (Qwen3-0.6B against its bf16 reference, 16 windows of a text, 4096 positions):
+With several `-m` the run ends with three tables (the percentages, the geometric means with the answer nats, the flipped tokens) and the count of preserved continuations of every model. This is the first one:
 
 ```text
 model             quantizer         GiB     bpw            Mean TV        CVaR 10% TV         CVaR 1% TV          Geomean LDD       Same top %
-Qwen3-0.6B-BF16   stock           1.400  16.001    0.0087 ± 0.0008    0.0398 ± 0.0030    0.0810 ± 0.0068     0.0086 ±  0.0008  100.000 ± 0.000
-Qwen3-0.6B-Q8_0   stock           0.744   8.502    1.0132 ± 0.0906    4.2290 ± 0.1863    7.7331 ± 0.5062     1.0925 ±  0.1005   99.023 ± 0.190
-Qwen3-0.6B-Q4_K_M stock           0.445   5.090    5.2131 ± 0.4364   21.8514 ± 0.9516   37.6396 ± 2.0108     5.7286 ±  0.5121   94.751 ± 0.716
-Qwen3-0.6B-Q2_K   stock           0.318   3.633   18.2204 ± 1.5245   66.4096 ± 1.7554   90.8796 ± 3.5065    18.6950 ±  1.8203   84.302 ± 1.904
+model-BF16        stock             ...     ...            ... ± ...          ... ± ...           ... ± ...            ... ± ...          ... ± ...
+model-Q4_K_M      stock             ...     ...            ... ± ...          ... ± ...           ... ± ...            ... ± ...          ... ± ...
 ```
 
 The BF16 row is the bf16 model measured against its own reference: the floor of the measurement (the reference is made by decoding one token
@@ -284,15 +280,15 @@ Older readers ignore it; older files without it remain readable.
 - **Mode 1, the logits are projected.** The logits of a model are $`z = Uh`$ (the output matrix times the state), so the file keeps the states and the matrix once, and the logits of
   the reference are made when they are needed, for the positions of a sequence in one batch (one matrix product, on the GPU if there is one). After the header: the type of the output
   matrix (`int32`), its size (`uint64`) and its bytes as they are in the model; then for each sequence the length of the prefix (`int32`), the prefix tokens and the generated tokens (`int32` each), the states
-  (`float32`, gen × $`D`$) and the room $`\rho`$ (`float32`, gen). The states are 8 KB per position at $`D = 2048`$; the matrix is 1 GB for a vocabulary of 248 320 tokens in bf16.
-  This is exact: for 16 sequences of Qwen3-0.6B the file is 328 MB (311 MB of them the matrix), against 2.5 GB for the logits of every position, and the TV of Q4_K_M is 5.2131 % in both.
+  (`float32`, gen × $`D`$) and the room $`\rho`$ (`float32`, gen). The states are $`4D`$ bytes per position and the matrix is $`V \cdot D`$ values once, against $`4V`$ bytes per position for the logits.
+  This is exact: the TV is the same as with the logits kept.
 - **Mode 0, the logits are kept.** For a model whose logits are not $`Uh`$ (it scales them, adds a bias or caps them, as the Gemma models do with a tanh) the file keeps the logits of
   each position: the largest ones until the probability left out is at most `--ref-tail` (1e-4 by default), and the log of the sum of exp over the whole vocabulary, so that $`p`$ of every kept token
   and the mass $`p_{rest}`$ of the others are known. TV is summed over the kept tokens and the rest counts as $`|q_{rest} - p_{rest}|`$: exact when both put the rest of their mass on the same
   tokens, and off by at most $`p_{rest} \le`$ `--ref-tail` in any case (the detailed output prints the largest $`p_{rest}`$ it met). Here a confident position keeps a few tokens and a flat one
-  thousands: 465 MB at 1e-4 and 139 MB at 1e-3 for the same 16 sequences.
+  thousands, and a larger `--ref-tail` makes the file smaller.
 
-The mode is chosen when the reference is made: at the first prefix the total variation distance between the softmax of the logits and the softmax of $`Uh`$ is measured, and the logits are taken as projected if it is below 2e-4, the level of the floor of the measurement (it is 5e-7 for Qwen3-0.6B; the logits of one token can still be off by 0.03 where a backend multiplies in half precision, which is why it is the distribution that is judged).
+The mode is chosen when the reference is made: at the first prefix the total variation distance between the softmax of the logits and the softmax of $`Uh`$ is measured, and the logits are taken as projected if it is below 2e-4, the level of the floor of the measurement (the logits of one token can still be off by 0.03 where a backend multiplies in half precision, which is why it is the distribution that is judged).
 
 **`name.<model>.tsv`** (`--out name`): one line per position, `seq`, `pos`, `flip` (0 or 1), `tv`, `ldd`, `move` (the distance $`\lVert\hat h - h\rVert`$), `rho`,
 `margin` and `dp` (`tv` and `dp` as fractions of 1, not in percent).

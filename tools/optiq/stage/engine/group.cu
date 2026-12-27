@@ -35,6 +35,87 @@ extern "C" void optiq_group_free(optiq_group * g) {
     delete g;
 }
 
+extern "C" int optiq_group_clear(optiq_group * g) {
+    if (!g) return -2;
+    oq_device_guard lock(g->device);
+    CK(cudaSetDevice(g->device));
+    CK(cudaMemsetAsync(g->D, 0, (size_t) g->R * g->TA * 4, cudaStreamPerThread));
+    CK(cudaStreamSynchronize(cudaStreamPerThread));
+    return 0;
+}
+
+// row by row: the values beyond the bound t of the row become 0, and sum2 the sum of squares of what is left
+template <int NT>
+__global__ void k_group_clip(float * G, int64_t TA, const float * t, double * sum2) {
+    __shared__ ff sh[3 * (NT / 32)];
+    float * g = G + (size_t) blockIdx.x * TA;
+    const float bound = t[blockIdx.x];
+    ff q = {0, 0}, z0 = {0, 0};
+    for (int64_t i = threadIdx.x; i < TA; i += NT) {
+        const float v = fabsf(g[i]) <= bound ? g[i] : 0.0f;
+        g[i] = v;
+        ff_add(q, v * v);
+    }
+    double s2, d1, d2;
+    block_red3<NT>(q, z0, z0, sh, s2, d1, d2);
+    if (threadIdx.x == 0) sum2[blockIdx.x] = s2;
+}
+
+extern "C" int optiq_group_clip(optiq_group * g, const float * t, double * sum2) {
+    if (!g || !t || !sum2) return -2;
+    oq_device_guard lock(g->device);
+    oq_cuda_allocations allocations;
+    CK(cudaSetDevice(g->device));
+    float * dt;
+    double * ds;
+    DA(dt, (size_t) g->R * 4); DA(ds, (size_t) g->R * 8);
+    CK(cudaMemcpy(dt, t, (size_t) g->R * 4, cudaMemcpyHostToDevice));
+    k_group_clip<256><<<(unsigned) g->R, 256>>>(g->D, g->TA, dt, ds);
+    CK(cudaGetLastError());
+    CK(cudaMemcpy(sum2, ds, (size_t) g->R * 8, cudaMemcpyDeviceToHost));
+    return 0;
+}
+
+// V [R][n] = (1 / TA) sum_t c_t A_t G[r][tok_t]: the adjoint of what group_add puts on the group (no taps, no correction of the first tokens), tile by tile
+extern "C" int optiq_group_adjoint_source(optiq_group * g, const float * A, const optiq_activation_source * source, const uint16_t * A16,
+                                          int64_t T, int n, const float * c, const int32_t * tok, float * V) {
+    if (!g || (!A && !source && !A16) || !V || T <= 0 || T > INT_MAX || n <= 0) return -2;
+    oq_device_guard lock(g->device);
+    oq_cuda_allocations allocations;
+    CK(cudaSetDevice(g->device));
+    const int64_t R = g->R;
+    const size_t requested = oq_env_mb("OPTIQ_TILE_MB", size_t(32) << 20);
+    allocations.limit = workspace_bytes();
+    if (!requested || !allocations.limit) return -2;
+    const size_t tile_bytes = std::min(requested, std::max<size_t>(size_t(n) * 4, allocations.limit / 16));
+    allocations.external = 2 * std::min(tile_bytes, size_t(T) * n * 4);
+    oq_activation_tiles tiles;
+    CK(A16 && !A && !source ? tiles.init16(A16, T, n, tile_bytes) : tiles.init(A, T, n, tile_bytes, false, source));
+    const int64_t TC = tiles.capacity();
+    const int64_t RC = std::max<int64_t>(1, std::min<int64_t>(R, (size_t(32) << 20) / (size_t(TC) * 4)));
+    float *dV, *dD, *dc = nullptr;
+    int32_t * dtok;
+    DA(dV, size_t(R) * n * 4); DA(dD, size_t(RC) * TC * 4); DA(dtok, T * 4);
+    std::vector<int32_t> identity;
+    if (!tok) { identity.resize(T); for (int64_t t = 0; t < T; ++t) identity[t] = int32_t(t); tok = identity.data(); }
+    CK(cudaMemcpy(dtok, tok, T * 4, cudaMemcpyHostToDevice));
+    if (c) { DA(dc, T * 4); CK(cudaMemcpy(dc, c, T * 4, cudaMemcpyHostToDevice)); }
+    const float a = 1.0f / (float) g->TA;
+    if (tiles.each([&](const float * at, int64_t first, int64_t count) -> int {
+        const float beta = first ? 1.0f : 0.0f;                // the first tile starts the sum
+        for (int64_t r0 = 0; r0 < R; r0 += RC) {
+            const int64_t rc = std::min(RC, R - r0);
+            k_gather_grp<<<nblk(rc * count), 256>>>(dD, g->D, g->TA, dtok + first, count, rc, r0);
+            if (dc) k_scale_rows_by<<<nblk(rc * count), 256>>>(dD, count, rc, dc + first);
+            CB(cublasSgemm(blas(), CUBLAS_OP_N, CUBLAS_OP_N, n, (int) rc, (int) count, &a, at, n, dD, (int) count, &beta, dV + size_t(r0) * n, n));
+        }
+        return 0;
+    })) return -1;
+    CK(cudaGetLastError());
+    CK(cudaMemcpy(V, dV, size_t(R) * n * 4, cudaMemcpyDeviceToHost));
+    return 0;
+}
+
 // Gather BOS inputs from the already uploaded member tile, together with their routing metadata.
 __global__ void k_group_first_inputs(const float * A, int n, int64_t tile_first, const int64_t * rows, int64_t count,
                                      const int32_t * tok, const float * c, float * out, int32_t * otok, float * oc) {

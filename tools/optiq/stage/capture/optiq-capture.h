@@ -4,8 +4,8 @@
 
 #pragma once
 
-#include "optiq-copy.h"
-#include "optiq-storage.h"
+#include "../memory/optiq-copy.h"
+#include "../memory/optiq-storage.h"
 #include <cuda_runtime.h>
 #include <array>
 #include <cstdio>

@@ -10,7 +10,7 @@ if (GGML_CUDA)
     add_library(optiq-engine STATIC
         engine/run.cu engine/group.cu engine/memory.cu
         engine/descent.cu engine/grid.cu engine/tail.cu engine/objective.cu engine/pull.cu engine/taps.cu engine/factor.cu engine/curvature.cu engine/util.cu
-        optiq-iqtables.cpp)
+        format/optiq-iqtables.cpp)
     set_target_properties(optiq-engine PROPERTIES CUDA_ARCHITECTURES "${CMAKE_CUDA_ARCHITECTURES}" POSITION_INDEPENDENT_CODE ON)
     target_include_directories(optiq-engine PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
     target_include_directories(optiq-engine PRIVATE ${CMAKE_SOURCE_DIR}/ggml/src)      # ggml-common.h: the grids of the I-quants
@@ -19,8 +19,13 @@ if (GGML_CUDA)
     target_compile_options(optiq-engine PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:-O3> $<$<COMPILE_LANGUAGE:CUDA>:--resource-usage> "$<$<COMPILE_LANGUAGE:CUDA>:SHELL:--default-stream per-thread>")
     target_link_libraries(optiq-engine PUBLIC CUDA::cudart CUDA::cublas)
 
+    # the stage driver (the code behind optiq_run_stage_buffered), one file per topic; driver/stage.cpp also holds the tool's main
+    set(OPTIQ_DRIVER_SOURCES
+        driver/config.cpp driver/weights.cpp driver/dumps.cpp driver/prefetch.cpp driver/drift.cpp driver/quantize.cpp
+        driver/slice.cpp driver/plain.cpp driver/group.cpp driver/gdp.cpp driver/stage.cpp)
+
     set(TARGET optiq-stage)
-    add_executable(${TARGET} optiq-stage.cpp ../arch/registry.cpp)
+    add_executable(${TARGET} ${OPTIQ_DRIVER_SOURCES} ../arch/registry.cpp)
     target_link_libraries(${TARGET} PRIVATE optiq-licenses optiq-engine llama-common ggml ggml-base ${CMAKE_THREAD_LIBS_INIT})
     target_compile_features(${TARGET} PRIVATE cxx_std_17)
 
@@ -41,7 +46,10 @@ if (GGML_CUDA)
     target_compile_features(optiq-capture-test PRIVATE cxx_std_17)
 
     set(TARGET optiq-layer)
-    add_executable(${TARGET} ../layer/optiq-layer.cpp optiq-stage.cpp ../arch/registry.cpp)
+    set(OPTIQ_LAYER_SOURCES
+        ../layer/main.cpp ../layer/sweep.cpp ../layer/options.cpp ../layer/samples.cpp ../layer/capture.cpp ../layer/dump.cpp
+        ../layer/observer.cpp ../layer/residency.cpp)
+    add_executable(${TARGET} ${OPTIQ_LAYER_SOURCES} ${OPTIQ_DRIVER_SOURCES} ../arch/registry.cpp)
     target_compile_definitions(${TARGET} PRIVATE OPTIQ_STAGE_NO_MAIN)
     target_include_directories(${TARGET} PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR})
     target_link_libraries(${TARGET} PRIVATE optiq-licenses optiq-engine llama-common llama ggml ggml-base ${CMAKE_THREAD_LIBS_INIT})
@@ -49,7 +57,7 @@ if (GGML_CUDA)
 endif()
 
 # host check of the block layouts of optiq-fmt.h against ggml
-add_executable(optiq-fmt-test optiq-fmt-test.cpp optiq-iqtables.cpp)
+add_executable(optiq-fmt-test format/optiq-fmt-test.cpp format/optiq-iqtables.cpp)
 target_include_directories(optiq-fmt-test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_SOURCE_DIR}/ggml/src)
 target_link_libraries(optiq-fmt-test PRIVATE ggml ggml-base)
 target_compile_features(optiq-fmt-test PRIVATE cxx_std_17)
@@ -84,6 +92,9 @@ target_include_directories(optiq-gdp-gamma-test PRIVATE ${CMAKE_SOURCE_DIR}/src 
 target_compile_features(optiq-gdp-gamma-test PRIVATE cxx_std_17)
 target_link_libraries(optiq-gdp-gamma-test PRIVATE ggml ggml-base ggml-cpu)
 
+add_executable(optiq-env-test EXCLUDE_FROM_ALL ../tests/env-test.cpp)
+target_compile_features(optiq-env-test PRIVATE cxx_std_17)
+
 add_executable(optiq-tap-stack-test EXCLUDE_FROM_ALL ../tests/tap-stack-test.cpp)
 target_compile_features(optiq-tap-stack-test PRIVATE cxx_std_17)
 
@@ -92,7 +103,7 @@ target_link_libraries(optiq-capture-layout-test PRIVATE ggml-base)
 target_compile_features(optiq-capture-layout-test PRIVATE cxx_std_17)
 
 if (GGML_CUDA)
-    add_executable(optiq-matrix-bank-test EXCLUDE_FROM_ALL ../tests/matrix-bank-test.cpp optiq-stage.cpp ../arch/registry.cpp)
+    add_executable(optiq-matrix-bank-test EXCLUDE_FROM_ALL ../tests/matrix-bank-test.cpp ${OPTIQ_DRIVER_SOURCES} ../arch/registry.cpp)
     target_compile_definitions(optiq-matrix-bank-test PRIVATE OPTIQ_STAGE_NO_MAIN)
     target_include_directories(optiq-matrix-bank-test PRIVATE ${CMAKE_SOURCE_DIR}/ggml/src)
     target_compile_features(optiq-matrix-bank-test PRIVATE cxx_std_17)
@@ -100,14 +111,14 @@ if (GGML_CUDA)
 endif()
 
 set(OPTIQ_TEST_TARGETS optiq-reference-test optiq-drift-test optiq-conv-fold-test optiq-capture-layout-test
-    optiq-storage-test optiq-copy-test optiq-fmt-test optiq-hc-graph-test optiq-gdp-gamma-test optiq-tap-stack-test)
+    optiq-storage-test optiq-copy-test optiq-fmt-test optiq-hc-graph-test optiq-gdp-gamma-test optiq-tap-stack-test optiq-env-test)
 if (GGML_CUDA)
     list(APPEND OPTIQ_TEST_TARGETS optiq-engine-test optiq-engine-tap-test optiq-engine-factor-test optiq-capture-test optiq-matrix-bank-test)
 endif()
 add_custom_target(optiq-tests DEPENDS ${OPTIQ_TEST_TARGETS})
 
 if (LLAMA_OPTIQ_TESTS)
-    foreach(name reference drift conv-fold capture-layout storage copy fmt hc-graph gdp-gamma tap-stack)
+    foreach(name reference drift conv-fold capture-layout storage copy fmt hc-graph gdp-gamma tap-stack env)
         add_test(NAME optiq-${name} COMMAND optiq-${name}-test)
     endforeach()
     add_test(NAME optiq-storage-ram-only COMMAND optiq-storage-test ram-only)   # a looped sweep never spills to a scratch file

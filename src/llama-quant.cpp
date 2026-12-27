@@ -3494,7 +3494,8 @@ static void llama_model_quantize_impl(const std::string & fname_inp, const std::
                 tt == GGML_TYPE_Q2_K || tt == GGML_TYPE_Q3_K || tt == GGML_TYPE_Q4_K || tt == GGML_TYPE_Q5_K || tt == GGML_TYPE_Q6_K ||
                 tt == GGML_TYPE_Q4_0 || tt == GGML_TYPE_Q4_1 || tt == GGML_TYPE_Q5_0 || tt == GGML_TYPE_Q5_1 || tt == GGML_TYPE_Q8_0 ||
                 tt == GGML_TYPE_IQ4_NL || tt == GGML_TYPE_IQ4_XS || tt == GGML_TYPE_IQ2_XXS || tt == GGML_TYPE_IQ2_XS ||
-                tt == GGML_TYPE_IQ2_S || tt == GGML_TYPE_IQ3_XXS || tt == GGML_TYPE_IQ3_S || tt == GGML_TYPE_MXFP4;
+                tt == GGML_TYPE_IQ2_S || tt == GGML_TYPE_IQ3_XXS || tt == GGML_TYPE_IQ3_S || tt == GGML_TYPE_MXFP4 ||
+                tt == GGML_TYPE_TQ1_0 || tt == GGML_TYPE_TQ2_0;
             const bool quantizes = tt != t->type;
             const bool eligible = searchable && ggml_n_dims(t) >= 2 && strncmp(t->name, "blk.", 4) == 0;
             const char * method = !quantizes ? "keep" : (eligible ? "optiq" : "plain");

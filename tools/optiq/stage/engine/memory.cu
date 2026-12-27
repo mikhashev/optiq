@@ -47,7 +47,7 @@ cublasHandle_t blas() {
         cublasSetStream(h[dev], cudaStreamPerThread);
         // OPTIQ_TF32=1: the fp32 GEMMs (the Gram matrix, D = E A', the pull) on the tensor cores of Ampere and later, with
         // 10-bit mantissas in the products and fp32 sums. Off by default: it changes the rows, check it on the quality tool
-        static const bool tf32 = getenv("OPTIQ_TF32") && !strcmp(getenv("OPTIQ_TF32"), "1");
+        static const bool tf32 = optiq_env_flag("OPTIQ_TF32");
         if (tf32) cublasSetMathMode(h[dev], CUBLAS_TF32_TENSOR_OP_MATH);
     }
     return h[dev];
@@ -72,7 +72,7 @@ extern "C" int optiq_device_count(void) {
     return n;
 }
 
-extern "C" int64_t optiq_group_row_capacity(int device, int64_t tokens, int64_t rows, int workers, int width, int64_t member_tokens) {
+extern "C" int64_t optiq_group_row_capacity(int device, int64_t tokens, int64_t rows, int workers, int width, int64_t member_tokens, int pull) {
     oq_device_guard lock(device);
     if (tokens <= 0 || rows <= 0 || workers <= 0 || width <= 0 || member_tokens <= 0 || cudaSetDevice(device) != cudaSuccess) return 0;
     const size_t share = workspace_bytes(0, false) / size_t(workers);
@@ -83,10 +83,9 @@ extern "C" int64_t optiq_group_row_capacity(int device, int64_t tokens, int64_t 
     const long double inputs = mode && !strcmp(mode, "0") ? 2 * activation + tile :
         mode && strcmp(mode, "0") ? 7.L * tile : std::max(7.L * tile, (long double) share / 2);
     const int block_width = std::min(width, 256) + std::min(width, 32);
-    const bool sequential = getenv("OPTIQ_SEQ_DESCENT");
-    const long double fixed = (long double) width * (sequential ? width : block_width) * 4 + inputs +
+    const long double fixed = (long double) width * block_width * 4 + inputs +
         20.L * member_tokens + tokens + (size_t(32) << 20);
-    const long double per_row = 4.L * tokens + 64.L * width;
+    const long double per_row = 4.L * tokens + (pull ? 68.L : 64.L) * width;          // (the pull: the linear term of the member, n floats a row)
     if (fixed + per_row > share) return 0;
     return (int64_t) std::min<long double>(rows, (share - fixed) / per_row);
 }

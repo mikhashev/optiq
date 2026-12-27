@@ -36,12 +36,12 @@
 #include <sys/mman.h>
 #include <unistd.h>
 #include "optiq-copy.h"
+#include "../util/optiq-env.h"
 
 // What the machine can still give. All the big host allocations of a run are made against this, not only against the budget of
 // the buffers: the budget counts the dumps and the streams, and a run also has pinned buffers, the arrays of the MoE stages,
 // the engine's host vectors and the allocator's own retention. When the memory that is really available falls below a reserve
-// the kernel starts to evict the code and the libraries of the process and everything stops (a stage took 16 minutes instead
-// of 20 seconds), so the reserve is never handed out: buffers go to files, prefetch waits, the pool is given back.
+// the kernel starts to evict the code and the libraries of the process and everything stops, so the reserve is never handed out: buffers go to files, prefetch waits, the pool is given back.
 namespace optiq_mem {
 inline size_t read_kb(const char * path, const char * key) {
     size_t kb = 0;
@@ -106,14 +106,11 @@ inline size_t process_rss() {
     return r;
 }
 // A ceiling on the footprint of the process, OPTIQ_RAM_CEILING_MB (default 80% of the memory the machine reports). The kernel and
-// the cgroup cannot be asked what a hypervisor will tolerate: the machine that was killed from outside showed 110 GB, no cgroup
-// limit and 99 GB in use. The ceiling does not depend on what the system says is available.
+// the cgroup cannot be asked what a hypervisor will tolerate: a machine can be killed from outside at a footprint that the system
+// calls available. The ceiling does not depend on what the system says is available.
 inline size_t ceiling() {
     static const size_t c = [] {
-        if (const char * s = std::getenv("OPTIQ_RAM_CEILING_MB")) {
-            char * end = nullptr; const auto v = std::strtoull(s, &end, 10);
-            if (*s != '-' && end != s && !*end && v <= (SIZE_MAX >> 20)) return size_t(v) << 20;
-        }
+        if (const long long v = optiq_env_int("OPTIQ_RAM_CEILING_MB", -1, 0, 1LL << 40); v >= 0) return size_t(v) << 20;
         const size_t t = total();
         return t ? t / 100 * 80 : SIZE_MAX;
     }();
@@ -122,10 +119,7 @@ inline size_t ceiling() {
 // OPTIQ_RAM_RESERVE_MB; default the larger of 8 GiB and a twelfth of the memory (at most a quarter).
 inline size_t reserve() {
     static const size_t r = [] {
-        if (const char * s = std::getenv("OPTIQ_RAM_RESERVE_MB")) {
-            char * end = nullptr; const auto v = std::strtoull(s, &end, 10);
-            if (*s != '-' && end != s && !*end && v <= (SIZE_MAX >> 20)) return size_t(v) << 20;
-        }
+        if (const long long v = optiq_env_int("OPTIQ_RAM_RESERVE_MB", -1, 0, 1LL << 40); v >= 0) return size_t(v) << 20;
         const size_t t = total();
         return t ? std::min(std::max(size_t(8) << 30, t / 12), t / 4) : size_t(8) << 30;
     }();
@@ -137,8 +131,7 @@ inline size_t reserve() {
 // puts the blocks back in the arenas), the arenas are few, and the heap is trimmed at the end of every stage.
 inline void tune_malloc() {
 #ifdef __GLIBC__
-    const char * e = std::getenv("OPTIQ_MALLOC_TUNE");
-    if (e && !std::strcmp(e, "0")) return;
+    if (!optiq_env_bool("OPTIQ_MALLOC_TUNE", true)) return;
     mallopt(M_MMAP_THRESHOLD, 1 << 20);
     mallopt(M_TRIM_THRESHOLD, 64 << 20);
     mallopt(M_ARENA_MAX, 8);
@@ -157,7 +150,7 @@ namespace optiq_storage_detail {
 // machine is throttled by the block layer: the copy workers sat in rq_qos_wait while the GPUs idled. The rest stays for what the
 // budget does not count (pinned buffers, the arrays of the MoE stages, the allocator, the page cache of the code and of the
 // model's CPU tensors) and for the reserve that is never handed out. A layer needs its carried stream and the dump of a stage in
-// memory at once (32 KiB each per token at 8192 channels): with less, the dump becomes a file mapping, which cannot be pinned for
+// memory at once (4 bytes a channel per token each): with less, the dump becomes a file mapping, which cannot be pinned for
 // the transfers and is read at disk speed.
 inline size_t default_ram_limit() {
     const size_t a = optiq_mem::available();
@@ -260,9 +253,9 @@ inline void unclaim(size_t n) {
 // Called before a RAM block goes back to the system or to the pool: the driver registration of its pages has to end first.
 inline void (*before_free)(void *, size_t) = nullptr;
 // Big RAM blocks are kept for the next buffer of about their size instead of going back to the system: a fresh block is
-// page-faulted on first touch, and the dump of every stage is 10-70 GiB. A pooled block is unpinned and discarded with MADV_DONTNEED: the
-// kernel may take its pages back when the memory is wanted (the page cache of the table of the PLE layer was starved by
-// pooled blocks that could not be reclaimed), and when nobody wants it the block comes back with its address range mapped. Its
+// page-faulted on first touch, and the dump of every stage is tens of GiB. A pooled block is unpinned and discarded with MADV_DONTNEED: the
+// kernel may take its pages back when the memory is wanted (the page cache of a big table was starved by pooled blocks that could
+// not be reclaimed), and when nobody wants it the block comes back with its address range mapped. Its
 // content is garbage either way. It still counts against the budget; it is given back when a claim needs the room (and
 // only if that makes the claim succeed).
 struct pooled { void * p; size_t bytes; };
@@ -305,14 +298,13 @@ inline bool claim_evicting(size_t n) {
     optiq_mem::invalidate();
     return claim(n);
 }
-// With 4 KiB pages the first touch of every page of a big block is a fault: 1.9 GiB/s on a virtual machine, so the dump of a
-// stage (50 GiB) takes 25 s to write. 2 MiB pages touch at 10 GiB/s on an idle machine, but when the memory is full of page
-// cache (as it is during a run: the model's file) every such fault compacts memory synchronously with the default
-// defrag=madvise, and the capture slowed down more than tenfold. So it is opt-in: OPTIQ_HUGEPAGES=1, for a machine with
+// With 4 KiB pages the first touch of every page of a big block is a fault, which is slow on a virtual machine. 2 MiB pages touch much
+// faster on an idle machine, but when the memory is full of page cache (as it is during a run: the model's file) every such fault
+// compacts memory synchronously with the default defrag=madvise, and the capture slows down many times over. So it is opt-in: OPTIQ_HUGEPAGES=1, for a machine with
 // /sys/kernel/mm/transparent_hugepage/defrag set to defer+madvise or with free memory to spare.
 inline void * alloc_ram(size_t n) {
     constexpr size_t huge = size_t(2) << 20;
-    static const bool want = [] { const char * s = std::getenv("OPTIQ_HUGEPAGES"); return s && std::strcmp(s, "0"); }();
+    static const bool want = optiq_env_bool("OPTIQ_HUGEPAGES", false);
     if (!want || n < 8 * huge) return std::malloc(n);
     void * p = nullptr;
     if (posix_memalign(&p, huge, n)) return nullptr;
@@ -450,7 +442,7 @@ public:
     explicit gate(size_t bytes, const char * what = "", bool wait = true) : held(bytes) {
         if (!bytes) return;
         state & s = st();
-        static const long limit_s = [] { const char * e = std::getenv("OPTIQ_RAM_WAIT_S"); return e ? std::atol(e) : 120L; }();
+        static const long limit_s = (long) optiq_env_int("OPTIQ_RAM_WAIT_S", 120, 0, 1 << 30);
         const auto t0 = std::chrono::steady_clock::now();
         bool shed_done = false;
         std::unique_lock<std::mutex> lock(s.m);
@@ -508,8 +500,7 @@ inline void start_monitor() {
         std::thread t;
         monitor() {
             t = std::thread([this] {
-                const char * e = std::getenv("OPTIQ_RAM_ABORT_S");
-                const long abort_s = e ? std::atol(e) : 30L;
+                const long abort_s = (long) optiq_env_int("OPTIQ_RAM_ABORT_S", 30, 0, 1 << 30);
                 long long low_since = 0;
                 while (!stop.load()) {
                     for (int i = 0; i < 5 && !stop.load(); ++i) std::this_thread::sleep_for(std::chrono::milliseconds(100));

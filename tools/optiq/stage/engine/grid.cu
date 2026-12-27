@@ -52,6 +52,7 @@ __global__ void k_pack(uint8_t * B, oq_fmt F, int64_t nblk_total, stp s) {
 
 // ---------------------------------------------------------------- the grid I-quants: moves of a unit of 8 weights
 //
+// BEGIN mathematical exposition (OptiQ-RG-1.0, Section 3, copyright 2026 Ivan K).
 // In IQ2_XXS .. IQ3_S the weight is d ls gscale sign magnitude and the magnitudes of a group of GW weights are an entry of the
 // codebook of the type (optiq-iqgrid.h), so the code of a weight cannot move alone. The moves are those of a unit of 8 weights:
 //   - the entry of a group replaced by any entry of the grid, the signs kept (NGRID candidates per group)
@@ -59,7 +60,8 @@ __global__ void k_pack(uint8_t * B, oq_fmt F, int64_t nblk_total, stp s) {
 //     unit stays even, which is what the 7 stored bits of the signs can hold)
 // A row is swept unit by unit (Gauss-Seidel): the best candidate of a unit is taken when it lowers f by more than tol, and
 // g = G e + v is brought up to date with the rows of G of the weights that moved. The multipliers and d move afterwards, in
-// k_k2_descent, which has no code tier for these types. One template for all five: the traits oq_grid<T> say what differs.
+// the multiplier and scale tiers of the block descent (k_bd_sub, k_bd_sb), which have no code tier for these types. One template for all five: the traits oq_grid<T> say what differs.
+// END mathematical exposition.
 template <bool Local>
 __device__ __forceinline__ float grid_gram(const float * G, const float * mix, int pairs, size_t stride, int sub, int n, int a, int b) {
     const size_t entry = size_t(a) * n + b;
@@ -242,14 +244,16 @@ __global__ void k_grid_sweep(const float * X, int n, oq_fmt F, const float * G, 
 
 // The joint move of a sub-block of the grid types: the multiplier ls and the entries of its groups together.
 //
+// BEGIN mathematical exposition (OptiQ-RG-1.0, Section 3, copyright 2026 Ivan K).
 // A step of ls moves every weight of the sub-block by a whole level of the grid, so with the entries frozen (the tier 2 of
-// k_k2_descent) it is almost never a gain, and a single entry replaced under the old ls (k_grid_sweep) never reaches the optimum
+// the multiplier tier of the block descent) it is almost never a gain, and a single entry replaced under the old ls (k_grid_sweep) never reaches the optimum
 // of another ls: the state is a local minimum of both, however far it is from the best of the sub-block. ggml quantizes the other
 // way round, it chooses the scale and the entries together. This does the same on the exact form: for a candidate ls' the entries
 // are projected onto the weights (signs kept, so the parity of the types that have one holds), then refined group by group on
 //     f(de) = 2 de' g + de' G de      over the SB weights of the sub-block   (g and G of the whole row stay exact: g is brought up
 //                                                                              to date with the rows of G of the weights that moved)
 // and the best candidate is taken when it lowers f by more than the same floor as in the descent.
+// END mathematical exposition.
 template <int T, int NT, bool Local = false>
 __global__ void k_grid_joint(const float * X, int n, oq_fmt F, const float * G, const float * G0, const float * V, const int * rows, stp S,
                              unsigned long long * stats, const float * wmix = nullptr, int pairs = 1, const float * gpack = nullptr) {
@@ -466,6 +470,7 @@ __global__ void k_build_u(int n, oq_fmt F, int64_t total, stp s, float * Ud, flo
 
 // ---------------------------------------------------------------- J descent of the grid types
 //
+// BEGIN mathematical exposition (OptiQ-RG-1.0, Section 3, copyright 2026 Ivan K).
 // The same linearised change of J as for the codes (gj, hj of every element), but the moves are those of k_grid_sweep: in every unit of 8
 // weights the entry of a group replaced (signs kept) or the signs flipped (one weight with free signs, two with parity). The best move of
 // a unit and its predicted gain -(de' gJ + 1/2 de' H de), including cross-weight terms, go to a cache (the probes start from the same
@@ -480,6 +485,7 @@ __global__ void k_build_u(int n, oq_fmt F, int64_t total, stp s, float * Ud, flo
 //     J(D') <= J(D) + ln sum_k pi_k [ 1 + sum_{t in slice} w_{k,t} (exp(s_k dD_t) - 1) ]
 // (J = inf_s [K(s) - s t]: the old saddle point in place of the infimum; the tokens outside the slice do not change). The bound is exact in the
 // step to all orders: a negative bound certifies a lower J for that isolated unit move.
+// END mathematical exposition.
 
 __device__ __forceinline__ void oq_top_insert(float (&gain)[OQ_J_SHORT], int (&code)[OQ_J_SHORT], int count, float g, int c) {
     if (!(g > gain[count - 1])) return;
@@ -724,18 +730,20 @@ __global__ void k_grid_j_moves(const int * rows, int nr, int n, oq_fmt F, const 
 
 // ---- the joint move of a sub-block on J: the multiplier ls and the entries of all its groups together
 //
+// BEGIN mathematical exposition (OptiQ-RG-1.0, Section 3, copyright 2026 Ivan K).
 // When no move of a unit lowers J any more, the row sits in a minimum of the unit moves, and a step of ls (a whole level of the grid for
 // every weight of the sub-block) with the entries re-chosen under it is the move that is not there. Like k_grid_joint on kappa2, but the
 // form is the tilted second-order model of J: m(de) = de' gJ + 1/2 de' H de, with H its curvature over the SB weights of the
 // sub-block (k_sub_pairs and one GEMM with the tilted weights W2: the blocks of the units alone do not hold the terms between
 // the units of a sub-block). The model proposes, the exact J decides, as for the units.
+// END mathematical exposition.
 
 // P[t][p] = a_ta a_tb for the NP = SB (SB + 1) / 2 pairs (a <= b, row by row) of the SB weights l0 .. l0 + SB - 1, for the tokens of a tile of A
 __global__ void k_sub_pairs(const float * A, int64_t count, int n, int l0, int SB, float * P) {
     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= count) return;
     const int NP = SB * (SB + 1) / 2;
-    float v[32];
+    float v[OQ_SB_MAX];
     for (int k = 0; k < SB; ++k) v[k] = A[i * n + l0 + k];
     int p = 0;
     for (int a = 0; a < SB; ++a) for (int b = a; b < SB; ++b) { P[i * NP + p] = v[a] * v[b]; ++p; }

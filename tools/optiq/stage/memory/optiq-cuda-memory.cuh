@@ -20,6 +20,7 @@
 #include <set>
 #include <vector>
 #include "optiq-copy.h"
+#include "../util/optiq-env.h"
 #include "optiq-storage.h"
 
 // Track every temporary allocation, including the ones made before an error.
@@ -94,9 +95,9 @@ public:
 };
 
 // A large host matrix (the activations of a stage) registered with the driver, so the DMA engine reads it in place: no staging
-// copy on the CPU, and the full PCIe rate (24 GiB/s per GPU on a Gen4 x16 slot, against 9-11 GiB/s through the staging slots,
-// which two GPUs share the memory bandwidth of the host for). The range is shared by all threads and released with the last user;
-// a file mapping cannot be registered, then the caller falls back to the staging path. Registering costs ~8 GiB/s.
+// copy on the CPU, and the full PCIe rate (the staging slots are slower, and two GPUs share the memory bandwidth of the host for them).
+// The range is shared by all threads and released with the last user; a file mapping cannot be registered, then the caller falls back
+// to the staging path. Registering costs time proportional to the size.
 class oq_pinned_range {
     struct entry { size_t bytes = 0; int refs = 0; };
     static std::mutex & lock() { static std::mutex m; return m; }
@@ -270,7 +271,7 @@ public:
         if (copy) cudaStreamSynchronize(copy);
         cudaStreamSynchronize(cudaStreamPerThread);
         pipeline_seconds += std::chrono::duration<double>(std::chrono::steady_clock::now() - drain_start).count();
-        if (transferred && (getenv("OPTIQ_PROFILE") || (count >= 100000 && size_t(count) * width * 4 >= (size_t(1) << 30)))) {
+        if (transferred && (optiq_env_flag("OPTIQ_PROFILE") || (count >= 100000 && size_t(count) * width * 4 >= (size_t(1) << 30)))) {
             fprintf(stderr, "transfer [GPU%d] passes %llu, uploaded %.2f GiB, host-copy %.2f s, slot-wait %.2f s, pipeline %.2f s, effective %.2f GiB/s\n",
                     device, (unsigned long long) passes, double(transferred) / (1ULL << 30), host_copy_seconds, slot_wait_seconds,
                     pipeline_seconds, double(transferred) / (1ULL << 30) / std::max(pipeline_seconds, 1e-9));

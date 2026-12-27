@@ -53,7 +53,7 @@ __global__ void k_factor_energy(oq_factor_ptr f, const float * c, int64_t T, dou
 __global__ void k_sub_pairs_t(const float * A, int64_t count, int n, int l0, int SB, float * P) {
     const int64_t t = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
     if (t >= count) return;
-    float v[32];
+    float v[OQ_SB_MAX];
     for (int k = 0; k < SB; ++k) v[k] = A[t * n + l0 + k];
     int p = 0;
     for (int a = 0; a < SB; ++a) for (int b = a; b < SB; ++b) { P[(size_t) p * count + t] = v[a] * v[b]; ++p; }

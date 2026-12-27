@@ -16,3 +16,5 @@ recipes/*
 .vscode/
 patches/
 *.diff
+rows/
+scratch/

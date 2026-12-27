@@ -23,12 +23,18 @@
 //
 //   MXFP4  32  0..15    -     1 (the constant)  -          no      T = the e2m1 values (OQ_MXFP4_VALUES), d a power of two
 //
+// the ternary types: one fp16 d per block of 256 and a trit per weight, w = d (q - 1); the sub-blocks of 32 only lay out the
+// moves, their multiplier is the constant 1
+//
+//   TQ1_0  32  0..2     1     1 (the constant)  -          no      five trits to a byte (and four in the last 4 bytes)
+//   TQ2_0  32  0..2     1     1 (the constant)  -          no      two bits to a weight (ggml reads the code 3 as 2 d: never written)
+//
 // (oq_fmt.lut = 1: the value of a code is T[q] and not q - offq; the step from a code to the next is T[q + 1] - T[q]; lut = 2:
 // the table of MXFP4. ggml orders its codes 0, 1, .. 12 and then -0, -1, .. -12; the engine's codes are the same 16 values in
 // increasing order, so that a step of a code is a step of the value through zero too, and oq_pack / oq_unpack translate.
 // oq_fmt.pow2 = 1: the scale is an E8M0 exponent, d = 2^(e - 128): the engine keeps it as an fp16 power of two)
 //
-// oq_unpack / oq_pack convert supported K, legacy and IQ ggml blocks to/from the engine fields; the
+// oq_unpack / oq_pack convert the ggml blocks of the supported formats to/from the engine fields; the
 // layouts follow dequantize_row_* of ggml-quants.c. d and dmin are the fp16 bit patterns.
 
 #include <stdint.h>
@@ -40,7 +46,8 @@
 #endif
 
 enum { OQ_Q2_K = 2, OQ_Q3_K = 3, OQ_Q4_K = 4, OQ_Q5_K = 5, OQ_Q6_K = 6, OQ_Q4_0 = 10, OQ_Q4_1 = 11, OQ_Q5_0 = 12, OQ_Q5_1 = 13, OQ_Q8_0 = 14,
-       OQ_IQ2_XXS = 16, OQ_IQ2_XS = 17, OQ_IQ3_XXS = 18, OQ_IQ4_NL = 20, OQ_IQ3_S = 21, OQ_IQ2_S = 22, OQ_IQ4_XS = 23, OQ_MXFP4 = 24 };
+       OQ_IQ2_XXS = 16, OQ_IQ2_XS = 17, OQ_IQ3_XXS = 18, OQ_IQ4_NL = 20, OQ_IQ3_S = 21, OQ_IQ2_S = 22, OQ_IQ4_XS = 23, OQ_MXFP4 = 24,
+       OQ_TQ1_0 = 25, OQ_TQ2_0 = 26 };
 
 // the values of the 16 codes of IQ4_NL and IQ4_XS (kvalues_iq4nl of ggml)
 #define OQ_IQ4NL_VALUES -127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113
@@ -55,8 +62,9 @@ OQ_HD static inline uint8_t oq_mxfp4_code(int nibble) { return (uint8_t) (nibble
 
 typedef struct {
     int type, SB, sbs, nsbb, nmax, offq, offs, lsmax, lmmax, has_min, blk_bytes;
-    int qk;      // weights per fp16 scale: 256 for K/grid IQ/IQ4_XS; 32 for legacy/IQ4_NL
-    int nols;    // 1: no multipliers to move (the legacy types have one scale per block of 32 and nothing between scale and code)
+    int qk;      // weights per fp16 scale: 256 for K/grid IQ/IQ4_XS/TQ; 32 for legacy/IQ4_NL
+    int nols;    // 1: no multipliers to move (the legacy types have one scale per block of 32 and nothing between scale and code, the
+                 // ternary ones one scale per 256)
     int lut;     // 1: the value of a code is the entry of a table (IQ4_NL, IQ4_XS), not q - offq
     int grid;    // 1: a grid I-quant (optiq-iqgrid.h): q is bit 7 the sign and bits 0..6 the magnitude, the weights of a unit come from a codebook
     int gw;      // the width of an entry of the grid: 8 or 4 weights
@@ -109,6 +117,9 @@ static inline oq_fmt oq_fmt_of(int type) {
         case OQ_IQ4_XS: return { OQ_IQ4_XS, 32, 5, 8, 15, 0, 32, 63, 0, 0, 136, 256, 0, 1 };
         // the e2m1 table of 16 values with one power-of-two scale per block of 32 (the E8M0 byte and 16 bytes of nibbles)
         case OQ_MXFP4:  return { OQ_MXFP4, 32, 5, 1, 15, 0, 0,  1, 0, 0, 17,  32,  1, 2, 0, 0, 0, 0.0f, 1 };
+        // the ternary types: w = d (q - 1), q 0..2, one fp16 d per 256 (the 8 sub-blocks of 32 have the multiplier 1)
+        case OQ_TQ1_0:  return { OQ_TQ1_0, 32, 5, 8, 2, 1, 0,  1, 0, 0, 54,  256, 1, 0 };
+        case OQ_TQ2_0:  return { OQ_TQ2_0, 32, 5, 8, 2, 1, 0,  1, 0, 0, 66,  256, 1, 0 };
         // the grid types: ls = 2 s + 1 (1..31, odd), w = d ls gscale sign magnitude; the last four fields are grid, gw, parity, gscale
         case OQ_IQ2_XXS: return { OQ_IQ2_XXS, 32, 5, 8,  127, 0, 0, 31, 0, 0, 66,  256, 0, 0, 1, 8, 1, 0.125f };
         case OQ_IQ2_XS:  return { OQ_IQ2_XS,  16, 4, 16, 127, 0, 0, 31, 0, 0, 74,  256, 0, 0, 1, 8, 1, 0.125f };
@@ -144,6 +155,20 @@ OQ_HD static inline void oq_k4_pack(uint8_t * q, const uint8_t * ls, const uint8
 
 OQ_HD static inline uint16_t oq_u16(const uint8_t * p) { return (uint16_t) (p[0] | (p[1] << 8)); }
 OQ_HD static inline void oq_put16(uint8_t * p, uint16_t v) { p[0] = (uint8_t) (v & 0xFF); p[1] = (uint8_t) (v >> 8); }
+
+// TQ1_0 keeps the trits t_0 .. t_4 of a byte (t_0 the most significant) as the fixed point ceil(256 v / 243), v = sum t_n 3^(4 - n): trit n
+// is the integer part of 3 times the fraction left after multiplying by 3^n (dequantize_row_tq1_0); the bytes of four trits keep them shifted up by one
+OQ_HD static inline uint8_t oq_trit(uint8_t byte, int n) {
+    uint8_t p = 1;
+    for (int i = 0; i < n; ++i) p = (uint8_t) (p * 3);
+    return (uint8_t) (((uint16_t) (uint8_t) (byte * p) * 3) >> 8);
+}
+OQ_HD static inline uint8_t oq_trits(const uint8_t * q, int count, int stride, int shift) {
+    int v = 0;
+    for (int n = 0; n < count; ++n) v = 3 * v + q[n * stride];
+    for (int s = 0; s < shift; ++s) v *= 3;
+    return (uint8_t) ((v * 256 + 242) / 243);
+}
 
 OQ_HD static inline void oq_unpack(int type, const uint8_t * b, uint8_t * q, uint8_t * ls, uint8_t * lm, uint16_t * d, uint16_t * dm) {
     switch (type) {
@@ -188,6 +213,20 @@ OQ_HD static inline void oq_unpack(int type, const uint8_t * b, uint8_t * q, uin
                 lm[ib] = 0;
                 for (int j = 0; j < 16; ++j) { q[32 * ib + j] = qs[16 * ib + j] & 0xF; q[32 * ib + 16 + j] = qs[16 * ib + j] >> 4; }
             }
+        } break;
+        case OQ_TQ1_0: {                                   // 32 bytes of five trits (weights 32 n + m), 16 more (160 + 16 n + m), 4 of four (240 + 4 n + j), d
+            for (int n = 0; n < 5; ++n) {
+                for (int m = 0; m < 32; ++m) q[32 * n + m] = oq_trit(b[m], n);
+                for (int m = 0; m < 16; ++m) q[160 + 16 * n + m] = oq_trit(b[32 + m], n);
+            }
+            for (int n = 0; n < 4; ++n) for (int j = 0; j < 4; ++j) q[240 + 4 * n + j] = oq_trit(b[48 + j], n);
+            *d = oq_u16(b + 52); *dm = 0;
+            for (int j = 0; j < 8; ++j) { ls[j] = 1; lm[j] = 0; }
+        } break;
+        case OQ_TQ2_0: {                                   // 64 bytes of four 2-bit codes (weight 128 j + 32 l + m in bits 2 l of byte 32 j + m), d
+            for (int j = 0; j < 2; ++j) for (int l = 0; l < 4; ++l) for (int m = 0; m < 32; ++m) q[128 * j + 32 * l + m] = (b[32 * j + m] >> (2 * l)) & 3;
+            *d = oq_u16(b + 64); *dm = 0;
+            for (int j = 0; j < 8; ++j) { ls[j] = 1; lm[j] = 0; }
         } break;
         case OQ_Q2_K: {
             for (int j = 0; j < 16; ++j) { ls[j] = b[j] & 15; lm[j] = b[j] >> 4; }
@@ -289,6 +328,17 @@ OQ_HD static inline void oq_pack(int type, uint8_t * b, const uint8_t * q, const
                 for (int j = 0; j < 16; ++j) qs[16 * ib + j] = (uint8_t) ((q[32 * ib + j] & 0xF) | ((q[32 * ib + 16 + j] & 0xF) << 4));
             }
             oq_put16(b + 2, (uint16_t) sh);
+        } break;
+        case OQ_TQ1_0: {
+            for (int m = 0; m < 32; ++m) b[m] = oq_trits(q + m, 5, 32, 0);
+            for (int m = 0; m < 16; ++m) b[32 + m] = oq_trits(q + 160 + m, 5, 16, 0);
+            for (int j = 0; j < 4; ++j) b[48 + j] = oq_trits(q + 240 + j, 4, 4, 1);
+            oq_put16(b + 52, d);
+        } break;
+        case OQ_TQ2_0: {
+            for (int i = 0; i < 64; ++i) b[i] = 0;
+            for (int j = 0; j < 2; ++j) for (int l = 0; l < 4; ++l) for (int m = 0; m < 32; ++m) b[32 * j + m] |= (uint8_t) ((q[128 * j + 32 * l + m] & 3) << (2 * l));
+            oq_put16(b + 64, d);
         } break;
         case OQ_Q2_K: {
             for (int j = 0; j < 16; ++j) b[j] = (uint8_t) ((ls[j] & 15) | ((lm[j] & 15) << 4));

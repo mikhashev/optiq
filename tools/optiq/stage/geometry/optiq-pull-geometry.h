@@ -5,8 +5,8 @@
 #pragma once
 
 #include <cmath>
-#include "optiq-stage.h"
-#include "../arch/arch.h"
+#include "../optiq-stage.h"
+#include "../../arch/arch.h"
 
 // Build geometry only when the tensor shape agrees with the declared graph layout.
 // Every group is complete; groups that feed a gate or an unnormalized V retain the

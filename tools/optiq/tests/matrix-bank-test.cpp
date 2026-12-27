@@ -3,7 +3,7 @@
 // See the repository LICENSING.md for mathematical and third-party material.
 
 #include "../stage/optiq-stage.h"
-#include "../stage/optiq-reference.h"
+#include "../stage/capture/optiq-reference.h"
 #include "../arch/arch.h"
 #include "ggml.h"
 #include "gguf.h"

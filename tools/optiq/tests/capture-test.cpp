@@ -2,8 +2,8 @@
 // SPDX-License-Identifier: LicenseRef-OptiQ-Restricted-1.0
 // See the repository LICENSING.md for mathematical and third-party material.
 
-#include "../stage/optiq-capture.h"
-#include "../stage/optiq-storage.h"
+#include "../stage/capture/optiq-capture.h"
+#include "../stage/memory/optiq-storage.h"
 #include <cstdio>
 
 static void check(bool v, const char * s) { if (!v) throw std::runtime_error(s); }

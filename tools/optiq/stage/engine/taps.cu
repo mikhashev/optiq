@@ -40,12 +40,14 @@ __global__ void k_scale_rows_by_row(float * M, int64_t len, int64_t rows, const 
     M[i] *= f[rowmap[i / len]];
 }
 
+// BEGIN mathematical exposition (OptiQ-RG-1.0, Section 3, copyright 2026 Ivan K).
 // The depthwise causal convolution of a row, on the token axis of its projected error e (D before the token factor):
 //     D[r][t] <- sum_{tau < K, tau <= position of t in its sequence} w[row][tau] e[r][t - tau]
 // in place, a block per row. D holds the tokens first .. first + count of the row (row stride ld); the values of the K - 1 tokens before
 // `first` come from carry [row][K - 1] (null at the first token of the stream), and the last K - 1 values of this piece go back into it
 // for the next piece. A chunk is staged in shared memory with the halo before it, so no output overwrites an input another thread reads.
 // The row of launch row r is rowmap[r] or row0 + r (its taps, its carry).
+// END mathematical exposition.
 
 __global__ void k_tap_fir(float * D, int64_t ld, int64_t count, int64_t first, int64_t seq, const float * w, int K,
                           const int * rowmap, int64_t row0, float * carry) {

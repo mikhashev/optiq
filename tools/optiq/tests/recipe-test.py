@@ -19,7 +19,7 @@ import yaml
 
 FORMATS = (
     "Q2_K Q3_K Q4_K Q5_K Q6_K Q4_0 Q4_1 Q5_0 Q5_1 Q8_0 "
-    "IQ2_XXS IQ2_XS IQ2_S IQ3_XXS IQ3_S IQ4_NL IQ4_XS MXFP4"
+    "IQ2_XXS IQ2_XS IQ2_S IQ3_XXS IQ3_S IQ4_NL IQ4_XS MXFP4 TQ1_0 TQ2_0"
 ).split()
 
 
@@ -90,12 +90,17 @@ def cpp_case(gguf, quantize, tmp):
         writer.add_tensor(name, raw, raw_dtype=gguf.GGMLQuantizationType.BF16)
         expected[name] = ("MXFP4" if expert else "Q8_0", "optiq")
     finish(writer)
-    cmd = [str(quantize), "--dry-run", "--recipe-out", str(recipe), str(path), "MXFP4_MOE"]
-    run = subprocess.run(cmd, capture_output=True, text=True)
-    if run.returncode:
-        sys.stderr.write(run.stdout + run.stderr)
-        run.check_returncode()
-    return check("C++", yaml.safe_load(recipe.read_text(encoding="utf-8")), expected)
+    errors = 0
+    for kind in ("MXFP4_MOE", "TQ1_0", "TQ2_0"):
+        args = [] if kind == "MXFP4_MOE" else ["--pure"]
+        target = expected if kind == "MXFP4_MOE" else {name: (kind, "optiq") for name in expected}
+        cmd = [str(quantize), *args, "--dry-run", "--recipe-out", str(recipe), str(path), kind]
+        run = subprocess.run(cmd, capture_output=True, text=True)
+        if run.returncode:
+            sys.stderr.write(run.stdout + run.stderr)
+            run.check_returncode()
+        errors += check(f"C++ {kind}", yaml.safe_load(recipe.read_text(encoding="utf-8")), target)
+    return errors
 
 
 def check(label, recipe, expected):

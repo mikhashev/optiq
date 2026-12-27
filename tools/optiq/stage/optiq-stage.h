@@ -10,7 +10,7 @@
 #include <numeric>
 #include <string>
 #include <vector>
-#include "optiq-storage.h"
+#include "memory/optiq-storage.h"
 #include "optiq-engine.h"
 
 struct optiq_arch;
@@ -112,6 +112,21 @@ struct optiq_dump {
         parallel(X.size(), [&](size_t b, size_t e) { for (size_t i = b; i < e; ++i) d[i] = narrow(s[i]); });
         X.clear();
     }
+    // A capture made by groups of batches: the rows of the group that is being captured are in X, the rows of the groups before it already are in Xb (x_base values
+    // of the capture: X starts there), and the group is compressed as soon as its distance from the vanilla input is taken, so the float rows of the whole sample
+    // are never held. `total` (values of the whole capture) is what Xb is reserved for at the first group
+    size_t x_base = 0;
+    template<class Parallel> void compress_tail(Parallel && parallel, size_t total = 0) {
+        if (X.empty()) return;
+        const size_t old = Xb.size();
+        if (!old && total) Xb.reserve(total);
+        Xb.resize_uninitialized(old + X.size());
+        const float * s = static_cast<const optiq_buffer<float> &>(X).data();
+        uint16_t * d = Xb.data() + old;
+        parallel(X.size(), [&](size_t b, size_t e) { for (size_t i = b; i < e; ++i) d[i] = narrow(s[i]); });
+        x_base += X.size();
+        X.clear();
+    }
     template<class Parallel> void expand(Parallel && parallel) {
         if (Xb.empty()) return;
         X.resize_uninitialized(Xb.size());
@@ -119,6 +134,7 @@ struct optiq_dump {
         float * d = X.data();
         parallel(Xb.size(), [&](size_t b, size_t e) { for (size_t i = b; i < e; ++i) d[i] = widen(s[i]); });
         Xb.clear();
+        x_base = 0;                                          // (X holds the whole capture again)
     }
     optiq_buffer<uint16_t> Xh;           // BF16 reference rows; omitted when complete pairing permits delta_only
     // Routed reference capture can retain independently releasable BF16 rows.
@@ -154,6 +170,10 @@ struct optiq_pull_geometry {
 };
 
 struct optiq_dumps {
+    // The distance of the carried streams from the vanilla ones where block hc_drift_k of the layer writes into them (hyper-connections), [T][R] in bf16,
+    // made as the sample was captured, by groups of batches. The streams themselves (every hc stream of a token over the whole sample) are not kept for it
+    std::shared_ptr<const optiq_buffer<uint16_t>> hc_drift;
+    int hc_drift_k = -1;
     std::map<std::string, std::shared_ptr<optiq_dump>> mem;
     std::string dir;
     // Physical calibration token for each routed visit row (empty outside loop core).
@@ -174,6 +194,10 @@ struct optiq_dumps {
     std::map<std::string, optiq_pull_geometry> pull; // consumer geometry is per tensor, even when inputs alias
 };
 
+// the distance of the streams of block k of the layer for T tokens (a group of the batches of the sample), from the dumps of the quantized and the vanilla run of
+// that group: [T][R] in bf16, null when the dumps do not give it
+std::shared_ptr<const optiq_buffer<uint16_t>> optiq_hc_drift(const optiq_dumps & quantized, const optiq_dumps & vanilla, int k, int64_t R, int64_t T);
+
 extern std::vector<std::string> g_models;
 // tokens of a sequence of the calibration: the dumps hold the sequences one after another, and the first token of each is never pulled to the vanilla
 // output (0: unknown, the pull has no such guard)
@@ -183,7 +207,7 @@ extern int g_block_size;
 // the device the stage runs on (the fold of a writer behind a convolution runs there)
 extern int g_device;
 
-// Quantizes one architecture stage to a supported K, legacy or IQ ggml_type; qout is keyed by tensor name.
+// Quantizes one architecture stage to a ggml_type of the search (optiq-fmt.h); qout is keyed by tensor name.
 // and, when out_dir is not empty, are also written to <out_dir>/<name>.q
 // ref (optional): the same dumps taken on the vanilla (bf16) model from the stream the vanilla model would have at this layer. A tensor is then
 // fitted with local J on Aq, a vanilla RMS bound and a clipped reference pull in kappa2.

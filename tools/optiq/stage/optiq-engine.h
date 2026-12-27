@@ -19,25 +19,41 @@ typedef struct {
     int64_t (*span)(const void *, int64_t, int64_t); // consecutive physical rows, bounded by a segment
 } optiq_activation_source;
 
+// BEGIN mathematical exposition (OptiQ-RG-1.0, Section 3, copyright 2026 Ivan K).
 // the error of an output group (the MoE output: all experts and the shared expert) kept on the device, [R][TA]:
-// D contains member quantization errors and, with a reference, upstream/routing
-// drift plus the residual correction. The engine removes only the current
-// member's quantization error, searches against the fixed rest, then adds it back.
+// D contains member quantization errors. The engine removes only the current member's quantization error, searches against the fixed rest, then
+// adds it back. With a reference the group has a pull P: what the output is from the vanilla one before the members are rounded (the upstream, the
+// routing and the drift of the stream; zero on the first token of a sequence). As for a single tensor, the tail (J, the broken tokens, the bound t)
+// is the one of D, and P enters kappa2 only, clipped at t (P~): the energy of a row is (1 / TA) sum_t (D + P~)^2. P is not kept on the device: the
+// stage builds it in the buffer once, clips it, takes from it the linear term v of every member (optiq_group_adjoint_source) and clears the buffer
+// for D; a member is then searched with v and a constant of its rows (optiq_slice.pull_v, pull_c)
+// END mathematical exposition.
 typedef struct optiq_group optiq_group;
 optiq_group * optiq_group_create(int device, int64_t R, int64_t TA);
 void optiq_group_free(optiq_group * g);
+// the group starts again from zero
+int optiq_group_clear(optiq_group * g);
+// what the group holds, clipped row by row at t [R] (|value| > t[r]: 0); sum2 [R]: the sum of squares of the clipped rows
+int optiq_group_clip(optiq_group * g, const float * t, double * sum2);
+// V [R][n] = (1 / TA) sum_t c_t A_t G[r][tok_t] (tok NULL: t, c NULL: 1): the adjoint of optiq_group_add_source, without its correction of the
+// first tokens (the pull is zero there) and without taps
+int optiq_group_adjoint_source(optiq_group * g, const float * A, const optiq_activation_source * source, const uint16_t * A16,
+                               int64_t T, int n, const float * c, const int32_t * tok, float * V);
+// BEGIN mathematical exposition (OptiQ-RG-1.0, Section 3, copyright 2026 Ivan K).
 // The depthwise causal convolution between a projection and what reads it (the slice tokens are consecutive, in sequences of `seq`
 // tokens, the state is zero at the start of each): the error of row r at the token t reaches the output as
 //     c_t sum_{tau < K, tau <= position of t in its sequence} w[r][tau] (A_{t - tau} . E_r)
 // w [R][K], K <= 8, w[r][0] on the current token. The tokens of a slice with taps are the tokens of the group in order (tok NULL).
 // rowc [R][T] or NULL: a factor of the row and the token after the convolution (the derivative of the activation after it), times c_t. The descent
 // models the Gram of the row with c_t alone (the factor of the token, as the mean of rowc over the rows of the output); what is kept is decided on D
+// END mathematical exposition.
 typedef struct {
     int           K;
     const float * w;
     int64_t       seq;
     const float * rowc;
 } optiq_taps;
+// BEGIN mathematical exposition (OptiQ-RG-1.0, Section 3, copyright 2026 Ivan K).
 // The factor of a row and a token after a nonlinearity. The output of a layer reads a projection through an activation, and an error of the row r on the
 // token t reaches the output multiplied by the derivative of the activation there: the output error of the row is
 //     D_r(t) = c_t kappa_r(t) (A_t . e_r),    kappa_r(t) = d h_r / d z_r (t),   z = W A' the pre-activation (the pair of a gated FFN: h = act(g) u)
@@ -45,6 +61,7 @@ typedef struct {
 // of taps (below) without the convolution, and it is also generated here: act and role say what h is, the engine makes kappa from the pre-activation of
 // the slice (on the vanilla input when the slice has a reference, A - Ad), and of its sibling (the other weights of a gated pair), in half precision
 // [R][T] on the device. The same slice, the same descent: the exact output error has it in D, the gradient has it in the adjoint.
+// END mathematical exposition.
 enum { OQ_ACT_NONE = 0, OQ_ACT_RELU, OQ_ACT_RELU_SQR, OQ_ACT_SILU, OQ_ACT_GELU, OQ_ACT_GELU_ERF };
 enum { OQ_ROLE_ALONE = 0, OQ_ROLE_GATE, OQ_ROLE_UP };   // h = act(z) | h = act(z) u (the slice is the gate) | h = act(g) z (the slice is the up)
 typedef struct {
@@ -93,7 +110,7 @@ typedef struct {
     const uint16_t * A16;     // or the same in bf16 (A NULL): it crosses the bus at half the size and is widened on the device
     const uint16_t * Ad;      // [T][n] BF16(Aq-Av), subtracted in FP32 before compression; NULL without reference.
                               // Dense J uses c Aq e; only kappa2 includes the clipped pull c W Ad + S.
-                              // NULL in group mode: the group buffer already contains the reference correction.
+                              // NULL in group mode: the pull of the group is pull_v / pull_c below.
     const uint16_t * S;       // [T][S_ld] bf16 or NULL: the distance of the stream from the vanilla one where this tensor writes into it (it closes a block);
                               // the first nrow channels are the rows of the slice. The tensor is pulled also to take it back: the pull of a row is
                               // c W Ad' + S, and the energy of D + pull is the distance of the stream after the block
@@ -119,6 +136,11 @@ typedef struct {
     const optiq_factor * factor; // NULL: none. The factor of the rows after the activation (above), made by the engine. Not with taps, a group, S or a ray pull;
                               // with Ad the pull is the pull of the output of the activation (kappa taken at the vanilla input), t NULL: the RMS of kappa W A
     float * row_dmax;         // optional output [nrow]: max over tokens of |D[r,t]| / t[r]
+    const float * pull_v;     // group mode with a pull, or NULL: [nrow][n] v = (c A)' P~ / TA of this member (optiq_group_adjoint_source on the clipped pull)
+    const double * pull_c;    // with pull_v: [nrow] sum_t P~^2 + 2 sum_t (D - this member's start) P~ over the TA tokens, the rest of the group being D less
+                              // starts[0]. The energy of a row is then (1 / TA) sum_t D^2 + 2 e . v + pull_c / TA, D holding the rounding alone
+    int repair_tail;         // group holds the full error. Reduce violations without increasing its peak or exceeding the energy bound.
+    const double * repair_k2; // optional [nrow] energy bound from before repair; otherwise energy is monotonic within the member
 } optiq_slice;
 
 typedef struct {
@@ -151,8 +173,8 @@ void optiq_engine_trim(void);
 
 int optiq_device_count(void);
 
-// Admission limit for a single group shard (two output buffers plus engine workspace).
-int64_t optiq_group_row_capacity(int device, int64_t tokens, int64_t rows, int workers, int width, int64_t member_tokens);
+// Admission limit for a single group shard (the error buffer plus engine workspace; pull != 0: the linear term of the pull of the member too).
+int64_t optiq_group_row_capacity(int device, int64_t tokens, int64_t rows, int workers, int width, int64_t member_tokens, int pull);
 
 // D [R][T] = c o (E A') on the GPU
 int optiq_gemm_D(const float * A, int64_t T, int n, const float * E, int64_t R, const float * c, float * D, int device);

@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: LicenseRef-OptiQ-Restricted-1.0
 // See the repository LICENSING.md for mathematical and third-party material.
 
-#include "../stage/optiq-conv-fold.h"
+#include "../stage/geometry/optiq-conv-fold.h"
 #include "ggml.h"
 #include "ggml-cpu.h"
 #include <cmath>

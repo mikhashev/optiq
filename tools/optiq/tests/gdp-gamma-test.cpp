@@ -20,7 +20,7 @@
 
 static void check(bool ok, const char * what) { if (!ok) throw std::runtime_error(std::string("gdp gamma check failed: ") + what); }
 
-int main() {
+static int run() {
     const int64_t d = 16, h = 3, r = 3, n = 5;
     std::mt19937 rng(7);
     std::normal_distribution<float> nd(0.0f, 1.0f);
@@ -105,4 +105,9 @@ int main() {
     run();
     printf("gdp gamma test passed\n");
     return 0;
+}
+
+int main() {
+    try { return run(); }
+    catch (const std::exception & e) { std::fprintf(stderr, "FAIL: %s\n", e.what()); return 1; }
 }

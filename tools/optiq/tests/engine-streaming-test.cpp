@@ -3,8 +3,8 @@
 // See the repository LICENSING.md for mathematical and third-party material.
 
 #include "../stage/optiq-engine.h"
-#include "../stage/optiq-fmt.h"
-#include "../stage/optiq-storage.h"
+#include "../stage/format/optiq-fmt.h"
+#include "../stage/memory/optiq-storage.h"
 #include "ggml.h"
 #include <cuda_runtime.h>
 #include <algorithm>
@@ -12,6 +12,7 @@
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <memory>
 #include <random>
 #include <stdexcept>
@@ -395,6 +396,215 @@ static void group_test(std::mt19937 & rng) {
     printf("group: noncontiguous routing, missing tokens, fixed rest and group restoration OK; k2 %.9g / %.9g, folded %.9g\n", reports[0].k2, reports[1].k2, reports[2].k2);
 }
 
+// A group with a pull (optiq-engine.h): the tail (J, the broken rows, dmax) is the one of the error of the rounding alone, kappa2 the energy of that error and the
+// pull clipped at t, against the CPU. The pull is made in the buffer (every token reads one channel of bf16 weights: exact), and the engine gets the term of the
+// member and the constant of its rows (the rest is the other member of the group)
+static void group_pull_test(std::mt19937 & rng) {
+    const int n = 256, R = 4, T = 1397, TA = 2309;
+    std::normal_distribution<float> normal(0, 0.1f);
+    std::vector<float> A(size_t(T) * n), x(R * n), c(T), restA(size_t(TA) * n), restE(R * n), target(R, 0.01f);
+    std::vector<float> pullA(size_t(TA) * n, 0.0f), pullW(R * n);
+    std::vector<int32_t> tok(T);
+    for (auto & v : A) v = normal(rng);
+    for (auto & v : x) v = normal(rng);
+    for (auto & v : restA) v = normal(rng);
+    for (auto & v : restE) v = normal(rng) * 0.01f;
+    auto bf16 = [](float f) { uint32_t u; memcpy(&u, &f, 4); u &= 0xffff0000u; memcpy(&f, &u, 4); return f; };
+    for (auto & v : pullW) v = bf16(normal(rng) * 0.08f);                         // |pull| > t on about a fifth of the tokens: those are not pulled
+    for (int t = 0; t < TA; ++t) pullA[size_t(t) * n + t % n] = 1.0f;
+    for (int t = 0; t < T; ++t) { c[t] = 0.1f + float(t % 7) / 7; tok[t] = (t * 17) % TA; }
+    auto plain = quantize(x, R, n, GGML_TYPE_Q4_K);
+    auto e = error(plain, x, GGML_TYPE_Q4_K);
+    const void * starts[] = {plain.data()};
+    optiq_report reports[3]{};
+    int64_t clipped = 0;
+    // the clipped pull on the host, and the linear term of the member and the sum of squares of every row it makes
+    auto pulled = [&](int r, int t) { const double p = pullW[r * n + t % n]; return std::fabs(p) <= target[r] ? p : 0.0; };
+    std::vector<double> v_ref(R * n, 0.0), sq_ref(R, 0.0);
+    for (int r = 0; r < R; ++r) {
+        for (int t = 0; t < TA; ++t) sq_ref[r] += pulled(r, t) * pulled(r, t);
+        for (int t = 0; t < T; ++t) for (int k = 0; k < n; ++k) v_ref[r * n + k] += double(c[t]) * A[size_t(t) * n + k] * pulled(r, tok[t]) / TA;
+    }
+    for (int mode = 0; mode < 3; ++mode) {
+        if (mode == 2) { unsetenv("OPTIQ_STREAM"); setenv("OPTIQ_FOLDED_MIN", "1", 1); setenv("OPTIQ_FOLDED_GROUP", "1", 1); }
+        else { setenv("OPTIQ_STREAM", mode ? "1" : "0", 1); unsetenv("OPTIQ_FOLDED_MIN"); unsetenv("OPTIQ_FOLDED_GROUP"); }
+        std::unique_ptr<optiq_group, decltype(&optiq_group_free)> g(optiq_group_create(0, R, TA), optiq_group_free);
+        check(bool(g), "group allocation failed");
+        check(optiq_group_add(g.get(), pullA.data(), TA, n, pullW.data(), R, nullptr, nullptr, 1) == 0, "group pull init failed");
+        std::vector<double> pull_sq(R);
+        check(optiq_group_clip(g.get(), target.data(), pull_sq.data()) == 0, "group pull clip failed");
+        std::vector<float> v(R * n), vrest(R * n);
+        check(optiq_group_adjoint_source(g.get(), A.data(), nullptr, nullptr, T, n, c.data(), tok.data(), v.data()) == 0, "group adjoint of the member failed");
+        check(optiq_group_adjoint_source(g.get(), restA.data(), nullptr, nullptr, TA, n, nullptr, nullptr, vrest.data()) == 0, "group adjoint of the rest failed");
+        for (int r = 0; r < R; ++r) {
+            check(near(pull_sq[r], sq_ref[r]), "group clip: the sum of squares of the clipped pull differs from the CPU reference");
+            double dv = 0, nv = 0;
+            for (int k = 0; k < n; ++k) { dv += (v[r * n + k] - v_ref[r * n + k]) * (v[r * n + k] - v_ref[r * n + k]); nv += v_ref[r * n + k] * v_ref[r * n + k]; }
+            check(dv <= 1e-8 * nv, "group adjoint: the linear term of the member differs from the CPU reference");
+        }
+        check(optiq_group_clear(g.get()) == 0, "group clear failed");
+        check(optiq_group_add(g.get(), restA.data(), TA, n, restE.data(), R, nullptr, nullptr, 1) == 0, "group rest init failed");
+        check(optiq_group_add(g.get(), A.data(), T, n, e.data(), R, c.data(), tok.data(), 1) == 0, "group routed init failed");
+        // the constant of the rows of the member: sum P~^2 + 2 sum_t (the rest) P~, the rest being the other member
+        std::vector<double> pull_c(R);
+        for (int r = 0; r < R; ++r) {
+            double dot = 0;
+            for (int k = 0; k < n; ++k) dot += double(restE[r * n + k]) * vrest[r * n + k];
+            pull_c[r] = pull_sq[r] + 2.0 * TA * dot;
+        }
+        optiq_slice sl{};
+        sl.group = g.get(); sl.tok = tok.data(); sl.A = A.data(); sl.T = T; sl.n = n; sl.nrow = R;
+        sl.x = x.data(); sl.c = c.data(); sl.t = target.data(); sl.type = OQ_Q4_K; sl.starts = starts; sl.n_starts = 1;
+        sl.pull_v = v.data(); sl.pull_c = pull_c.data();
+        std::vector<uint8_t> q(plain.size());
+        check(optiq_engine_run(&sl, q.data(), &reports[mode]) == 0, "group optimization with a pull failed");
+        const auto err = error(q, x, GGML_TYPE_Q4_K);
+        double k2 = 0, maxratio = 0, own = 0;
+        int64_t broken = 0;
+        clipped = 0;
+        for (int r = 0; r < R; ++r) {
+            std::vector<double> expected(TA);
+            for (int t = 0; t < TA; ++t) for (int k = 0; k < n; ++k)
+                expected[t] += double(restA[size_t(t) * n + k]) * restE[r * n + k];
+            for (int t = 0; t < T; ++t) for (int k = 0; k < n; ++k)
+                expected[tok[t]] += double(A[size_t(t) * n + k]) * err[r * n + k] * c[t];
+            double row_max = 0;
+            for (int t = 0; t < TA; ++t) {
+                const double u = pulled(r, t);
+                clipped += u == 0.0 && pullW[r * n + t % n] != 0.0f;
+                k2 += (expected[t] + u) * (expected[t] + u) / TA;
+                own += expected[t] * expected[t] / TA;
+                row_max = std::max(row_max, std::fabs(expected[t]) / target[r]);
+            }
+            maxratio = std::max(maxratio, row_max);
+            broken += row_max > 1;
+        }
+        check(near(reports[mode].k2, k2), "group kappa2 with the clipped pull differs from the CPU reference");
+        check(near(reports[mode].dmax, maxratio), "group tail is not the one of the error of the rounding alone");
+        check(reports[mode].end_broken == broken, "group broken rows are not the ones of the error of the rounding alone");
+        std::vector<double> s2(R), mx(R);
+        check(optiq_group_row_stats(g.get(), s2.data(), mx.data()) == 0, "group final stats failed");
+        double actual = 0; for (double v : s2) actual += v / TA;
+        check(near(actual, own), "group stats are not the error of the rounding the group holds");
+    }
+    unsetenv("OPTIQ_FOLDED_MIN"); unsetenv("OPTIQ_FOLDED_GROUP");
+    check(clipped > 0 && clipped < int64_t(R) * TA / 2, "the pull of the test is not clipped on a part of the tokens");
+    printf("group pull: tail of the rounding, kappa2 with the clipped pull (%lld of %lld pairs clipped) OK; k2 %.9g / %.9g, folded %.9g\n",
+           (long long) clipped, (long long) R * TA, reports[0].k2, reports[1].k2, reports[2].k2);
+}
+
+static void group_tail_repair_test() {
+    const int n = 32, R = 2, T = 4, TA = 6;
+    const int32_t tok[T] = {0, 2, 3, 5};
+    const float bounds[R] = {1.5f, 1.5f};
+    std::vector<float> A(T * n), fixed_a(TA * n), fixed(R * n), x(R * n);
+    for (int t = 0; t < T; ++t) A[t * n] = 1.0f;
+    for (int t = 0; t < TA; ++t) fixed_a[t * n + t] = 1.0f;
+    // Both rows start with code 2 at coordinate 0 and a scale of 1. Lowering
+    // that code fixes row 0 and would also fix row 1, but raises row 1's energy.
+    x[1] = x[n + 1] = 127.0f;
+    fixed[n + tok[0]] = -0.2f;
+    for (int t = 1; t < T; ++t) fixed[n + tok[t]] = -2.2f;
+    auto seed_x = x;
+    seed_x[0] = seed_x[n] = 2.0f;
+    const auto seed = quantize(seed_x, R, n, GGML_TYPE_Q8_0);
+    const auto initial = error(seed, x, GGML_TYPE_Q8_0);
+    const void * starts[] = {seed.data()};
+    std::unique_ptr<optiq_group, decltype(&optiq_group_free)> g(optiq_group_create(0, R, TA), optiq_group_free);
+    check(bool(g), "tail repair group allocation failed");
+    check(optiq_group_add(g.get(), fixed_a.data(), TA, n, fixed.data(), R, nullptr, nullptr, 1) == 0, "tail repair rest init failed");
+    check(optiq_group_add(g.get(), A.data(), T, n, initial.data(), R, nullptr, tok, 1) == 0, "tail repair member init failed");
+    optiq_slice sl{};
+    sl.group = g.get(); sl.tok = tok; sl.x = x.data(); sl.nrow = R; sl.n = n; sl.A = A.data(); sl.T = T;
+    sl.t = bounds; sl.starts = starts; sl.n_starts = 1; sl.type = OQ_Q8_0; sl.repair_tail = 1;
+    std::vector<uint8_t> out(seed.size());
+    optiq_report rep{};
+    check(optiq_engine_run(&sl, out.data(), &rep) == 0, "group tail repair failed");
+    check(rep.start_broken == 2 && rep.end_broken == 1, "tail repair did not fix just the row with an energy-decreasing move");
+    const size_t rb = ggml_row_size(GGML_TYPE_Q8_0, n);
+    check(std::memcmp(seed.data() + rb, out.data() + rb, rb) == 0, "tail repair accepted a row with greater energy");
+    double sq[R], peak[R];
+    check(optiq_group_row_stats(g.get(), sq, peak) == 0, "tail repair group stats failed");
+    check(peak[0] <= bounds[0] && peak[1] > bounds[1] && near(rep.k2, (sq[0] + sq[1]) / TA), "tail repair group was not updated");
+}
+
+// The knobs of the search that a slice shows: the cap of the block descent (OPTIQ_BD_ITERS), the stall of the tail search (OPTIQ_J_STALL), the sketch of the
+// folded search (OPTIQ_FOLD_SKETCH, a switch that "=0" does not switch on), the Hard-Concrete refit of the ternary types (OPTIQ_TQ_HC, 16 steps by default, 0: none; kept only when the exact
+// objective of the row improves, and said to do nothing for another type when it is set). A value that is not a number is not 0: the default stays
+static void knob_test() {
+    const int n = 256, T = 1500, R = 8;
+    struct result { optiq_report rep; std::vector<uint8_t> q; };
+    auto run_once = [&](ggml_type qt, int oq, float target_t) {
+        std::mt19937 g(5);
+        std::normal_distribution<float> normal(0, 0.15f);
+        std::vector<float> A(size_t(T) * n), x(R * n), c(T), target(R, target_t);
+        for (auto & v : A) v = normal(g);
+        for (auto & v : x) v = normal(g);
+        for (int t = 0; t < T; ++t) c[t] = 0.25f + float(t % 13) / 13;
+        auto plain = quantize(x, R, n, qt);
+        const void * starts[] = {plain.data()};
+        optiq_slice sl{};
+        sl.A = A.data(); sl.T = T; sl.n = n; sl.nrow = R; sl.x = x.data(); sl.c = c.data(); sl.t = target.data();
+        sl.type = oq; sl.starts = starts; sl.n_starts = 1;
+        result r; r.q.resize(plain.size());
+        check(optiq_engine_run(&sl, r.q.data(), &r.rep) == 0, "knob slice failed");
+        optiq_engine_release();
+        return r;
+    };
+    setenv("OPTIQ_SHRINK", "never", 1);
+    setenv("OPTIQ_STREAM", "0", 1);
+    // the cap of the block descent
+    const auto free_run = run_once(GGML_TYPE_Q4_K, OQ_Q4_K, 10.0f);
+    check(free_run.rep.passes > 3, "the descent of the knob test stops by itself in a few iterations: it cannot show a cap");
+    setenv("OPTIQ_BD_ITERS", "3", 1);
+    check(run_once(GGML_TYPE_Q4_K, OQ_Q4_K, 10.0f).rep.passes <= 3, "OPTIQ_BD_ITERS=3 did not cap the descent");
+    setenv("OPTIQ_BD_ITERS", "0", 1);
+    check(run_once(GGML_TYPE_Q4_K, OQ_Q4_K, 10.0f).rep.passes == 0, "OPTIQ_BD_ITERS=0 did not switch the descent off");
+    for (const char * bad : { "abc", "-4", "3x", "" }) {
+        setenv("OPTIQ_BD_ITERS", bad, 1);
+        const auto r = run_once(GGML_TYPE_Q4_K, OQ_Q4_K, 10.0f);
+        check(r.rep.passes == free_run.rep.passes && r.q == free_run.q, "a value of OPTIQ_BD_ITERS that is not a number changed the search");
+    }
+    unsetenv("OPTIQ_BD_ITERS");
+    // the stall of the tail search: a row broken at the start (a bound of 0.008)
+    const auto tail = run_once(GGML_TYPE_Q4_K, OQ_Q4_K, 0.008f);
+    check(tail.rep.start_broken > 0, "no row of the knob test is broken at the start: the tail search does not run");
+    setenv("OPTIQ_J_STALL", "1", 1);
+    check(run_once(GGML_TYPE_Q4_K, OQ_Q4_K, 0.008f).rep.j_iters <= tail.rep.j_iters, "OPTIQ_J_STALL=1 searched the tail for longer than the default");
+    setenv("OPTIQ_J_STALL", "abc", 1);
+    check(run_once(GGML_TYPE_Q4_K, OQ_Q4_K, 0.008f).rep.j_iters == tail.rep.j_iters, "a value of OPTIQ_J_STALL that is not a number changed the tail search");
+    unsetenv("OPTIQ_J_STALL");
+    // the folded search with the exact Gram, with its sketch ("=0" is not the sketch), and the same quality in all of them (OPTIQ_STREAM, any value of it, asks
+    // for the exact search and leaves the folded one out)
+    unsetenv("OPTIQ_STREAM");
+    setenv("OPTIQ_FOLDED_MIN", "1", 1);
+    const auto folded = run_once(GGML_TYPE_Q4_K, OQ_Q4_K, 10.0f);
+    setenv("OPTIQ_FOLD_SKETCH", "0", 1);
+    check(run_once(GGML_TYPE_Q4_K, OQ_Q4_K, 10.0f).q == folded.q, "OPTIQ_FOLD_SKETCH=0 switched the sketch on");
+    setenv("OPTIQ_FOLD_SKETCH", "1", 1);
+    const auto sketch = run_once(GGML_TYPE_Q4_K, OQ_Q4_K, 10.0f);
+    check(sketch.rep.k2 <= 1.1 * folded.rep.k2 && folded.rep.k2 <= 1.1 * sketch.rep.k2, "the sketch of the folded search is not within 10% of the exact Gram");
+    unsetenv("OPTIQ_FOLD_SKETCH"); unsetenv("OPTIQ_FOLDED_MIN");
+    // the Hard-Concrete refit of a ternary type is on (16 steps): not worse in the energy of any row than without it (OPTIQ_TQ_HC=0; a row keeps the refit only
+    // when its objective improves), and the codes of another type untouched
+    setenv("OPTIQ_TQ_HC", "0", 1);
+    const auto trits = run_once(GGML_TYPE_TQ2_0, OQ_TQ2_0, 10.0f);
+    const auto codes = run_once(GGML_TYPE_Q4_K, OQ_Q4_K, 10.0f);
+    unsetenv("OPTIQ_TQ_HC");
+    const auto refit = run_once(GGML_TYPE_TQ2_0, OQ_TQ2_0, 10.0f);
+    check(refit.rep.k2 <= trits.rep.k2 * (1 + 1e-9), "the Hard-Concrete refit made the energy of the ternary slice worse");
+    setenv("OPTIQ_TQ_HC", "abc", 1);
+    check(run_once(GGML_TYPE_TQ2_0, OQ_TQ2_0, 10.0f).q == refit.q, "a value of OPTIQ_TQ_HC that is not a number changed the default");
+    setenv("OPTIQ_TQ_HC", "8", 1);
+    check(run_once(GGML_TYPE_TQ2_0, OQ_TQ2_0, 10.0f).rep.k2 <= trits.rep.k2 * (1 + 1e-9), "the Hard-Concrete refit of 8 steps made the energy of the ternary slice worse");
+    check(run_once(GGML_TYPE_Q4_K, OQ_Q4_K, 10.0f).q == codes.q, "OPTIQ_TQ_HC changed the codes of a type that is not ternary");
+    unsetenv("OPTIQ_TQ_HC");
+    check(run_once(GGML_TYPE_Q4_K, OQ_Q4_K, 10.0f).q == codes.q, "the default of OPTIQ_TQ_HC changed the codes of a type that is not ternary");
+    unsetenv("OPTIQ_SHRINK"); unsetenv("OPTIQ_STREAM");
+    printf("knobs: descent cap %d passes -> 3 -> 0, bad values keep the default; tail %d iterations (stall 1: not more); sketch k2 %.6g against exact %.6g; Hard-Concrete k2 %.6g against %.6g\n",
+           free_run.rep.passes, tail.rep.j_iters, sketch.rep.k2, folded.rep.k2, refit.rep.k2, trits.rep.k2);
+}
+
 // The rows of a group do not depend on each other: all rows in one call against two row shards run by two threads at the same
 // time on the same device (OPTIQ_GROUP_WORKERS of the MoE stage). Same bytes of the rows, up to the order of the sums.
 static void concurrent_test(std::mt19937 & rng, int n = 256, int R = 8, int T = 1397, int TA = 2309, int W = 2, float target_t = 0.01f) {
@@ -499,6 +709,7 @@ static void format_search_test() {
         {GGML_TYPE_IQ2_XXS, OQ_IQ2_XXS}, {GGML_TYPE_IQ2_XS, OQ_IQ2_XS}, {GGML_TYPE_IQ2_S, OQ_IQ2_S},
         {GGML_TYPE_IQ3_XXS, OQ_IQ3_XXS}, {GGML_TYPE_IQ3_S, OQ_IQ3_S}, {GGML_TYPE_IQ4_NL, OQ_IQ4_NL},
         {GGML_TYPE_IQ4_XS, OQ_IQ4_XS}, {GGML_TYPE_MXFP4, OQ_MXFP4},
+        {GGML_TYPE_TQ1_0, OQ_TQ1_0}, {GGML_TYPE_TQ2_0, OQ_TQ2_0},
         {GGML_TYPE_Q2_K, OQ_Q2_K}, {GGML_TYPE_Q3_K, OQ_Q3_K}, {GGML_TYPE_Q4_K, OQ_Q4_K},
         {GGML_TYPE_Q5_K, OQ_Q5_K}, {GGML_TYPE_Q6_K, OQ_Q6_K}, {GGML_TYPE_Q4_0, OQ_Q4_0},
         {GGML_TYPE_Q4_1, OQ_Q4_1}, {GGML_TYPE_Q5_0, OQ_Q5_0}, {GGML_TYPE_Q5_1, OQ_Q5_1}, {GGML_TYPE_Q8_0, OQ_Q8_0},
@@ -575,7 +786,7 @@ static void failure_cleanup_test() {
     optiq_slice sl{}; sl.A = x.data(); sl.T = INT32_MAX; sl.n = 512; sl.nrow = 1;
     sl.x = x.data(); sl.starts = starts; sl.n_starts = 1; sl.type = OQ_Q4_K;
     // What this process holds is read from its own memory pool: the free memory of the device moves by hundreds of MiB with the other processes of the
-    // machine (the display runs on the same GPU), so a comparison of it cannot show a leak of a few MiB. The free memory stays as a gross guard.
+    // machine (a display can run on the same GPU), so a comparison of it cannot show a leak of a few MiB. The free memory stays as a gross guard.
     auto pool_bytes = [] {
         int device = 0; cudaGetDevice(&device);
         cudaMemPool_t pool; uint64_t reserved = 0;
@@ -628,6 +839,9 @@ int main() {
         slice_test(rng, 8192, 259, GGML_TYPE_Q8_0, OQ_Q8_0, false, false);
         slice_test(rng, 256, 10001, GGML_TYPE_Q4_K, OQ_Q4_K, false, false, 64, true);
         group_test(rng);
+        group_pull_test(rng);
+        group_tail_repair_test();
+        knob_test();
         concurrent_test(rng);
         if (getenv("OPTIQ_BENCH_SEARCH")) for (int W : {2, 4}) concurrent_test(rng, 512, 64, 6000, 20000, W, 0.0015f);   // the size of a member of the MoE group
         failure_cleanup_test();

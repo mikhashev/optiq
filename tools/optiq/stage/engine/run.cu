@@ -27,7 +27,7 @@ static int block_shrink_intensity(const float * resident_weighted, int64_t T, in
     CK(cudaMemset(sums, 0, 3 * sizeof(double)));
     k_squared_norm<<<std::min(256u, nblk(n)), 256>>>(diagonal, n, sums + 1);
     if (each([&](const float * B, int64_t, int64_t count) -> int {
-        k_lw_offdiag_energy<<<(unsigned) count, 128>>>(B, n, sums + 2);
+        k_lw_offdiag_energy<<<(unsigned) count, OQ_LW_NT>>>(B, n, sums + 2);
         return 0;
     })) return -1;
     const float inv = 1.0f / float(T), zero = 0, one = 1;
@@ -97,7 +97,7 @@ static int engine_run_once(const optiq_slice * sl, void * blocks, optiq_report *
     const oq_fmt F = oq_fmt_of(sl->type);
     const int QK = F.qk;
     const int nb = n / QK, nsb = n >> F.sbs;
-    if (n % QK) return -2;
+    if (n % QK || F.SB > OQ_SB_MAX) return -2;
     if (grp && (!sl->tok || grp->R != R)) return -2;
     CK(cudaSetDevice(sl->device));
     if (F.grid) CK(oq_upload_grids());
@@ -129,8 +129,8 @@ static int engine_run_once(const optiq_slice * sl, void * blocks, optiq_report *
                 fac->role < OQ_ROLE_ALONE || fac->role > OQ_ROLE_UP || (fac->role != OQ_ROLE_ALONE && !fac->sib))) return -2;
     const bool has_pair = fac && fac->role != OQ_ROLE_ALONE;
     const int tap_pairs = !taps ? 1 : tap_mode == 0 ? optiq_tap_stack::pair_count(taps->K) : taps->K;      // the matrices of the stack
-    const char * shrink_setting = getenv("OPTIQ_SHRINK");
-    const bool do_shrink = !taps && !fac && (shrink_setting ? !strcmp(shrink_setting, "always") : T < n);
+    const int shrink_setting = optiq_env_choice("OPTIQ_SHRINK", {"always", "never"});
+    const bool do_shrink = !taps && !fac && (shrink_setting >= 0 ? shrink_setting == 0 : T < n);
     const size_t sub_stride = size_t(nsb) * F.SB * F.SB, super_stride = size_t(nb) * QK * QK;
     const size_t gram_bytes = (sub_stride + super_stride) * sizeof(float) * tap_pairs;
     float * dGs = nullptr, * dGb = nullptr;
@@ -160,15 +160,18 @@ static int engine_run_once(const optiq_slice * sl, void * blocks, optiq_report *
     if ((sl->pull_groups && sl->pull_head <= 0) || sl->pull_head < 0 || (sl->pull_head > 0 &&
         (R % sl->pull_head || !has_delta || grp || sl->S || !(sl->pull_rms_eps >= 0) || !std::isfinite(sl->pull_rms_eps)))) return -2;
     if (taps && (!taps->w || taps->K < 1 || taps->K > OQ_TAP_MAX || has_delta || sl->S || sl->first)) return -2;
+    // the pull of a group (its linear term and constant from the stage) is made without taps, and it is the only pull of the slice
+    if (sl->pull_v && (!grp || !sl->pull_c || taps || sl->S)) return -2;
+    const bool repair = sl->repair_tail;
+    if (repair && (!grp || F.grid || taps || sl->pull_v || sl->n_starts != 1)) return -2;
     const size_t delta_bytes = has_delta ? activation_bytes : 0;
-    const char * folded_setting = getenv("OPTIQ_FOLDED");
+    const bool folded_on = optiq_env_bool("OPTIQ_FOLDED", true);
     // The folded search takes a member of a group too: its anchor gradient holds the rest of the group, its curvature is that of the member's own inputs, and the
     // output check at the end is on the group. (OPTIQ_FOLDED_MIN: the fewest tokens, default 16384)
-    const int64_t folded_min = getenv("OPTIQ_FOLDED_MIN") ? atoll(getenv("OPTIQ_FOLDED_MIN")) : 16384;
-    // (OPTIQ_FOLDED_GROUP=0: not for a group member. On the synthetic group of the engine test the folded search alone is 8% above the exact one, and 0.3% with the exact polish)
-    const bool group_folded = !getenv("OPTIQ_FOLDED_GROUP") || strcmp(getenv("OPTIQ_FOLDED_GROUP"), "0");
-    const bool folded_search = !taps && !fac && !mode && T >= folded_min && (!grp || group_folded) &&
-                               (!folded_setting || strcmp(folded_setting, "0"));
+    const int64_t folded_min = optiq_env_int("OPTIQ_FOLDED_MIN", 16384, 1);
+    // (OPTIQ_FOLDED_GROUP=0: not for a group member)
+    const bool group_folded = optiq_env_bool("OPTIQ_FOLDED_GROUP", true);
+    const bool folded_search = !taps && !fac && !mode && T >= folded_min && (!grp || group_folded) && folded_on;
     // Keep repeatedly-read inputs resident when A, A squared/scaled and a useful
     // output tile fit. Otherwise stream. Never choose residency from tile size alone.
     // the types without a grid take the diagonal of the J Hessian from the squared inputs (dA2): one tile of them, made again for
@@ -196,7 +199,7 @@ static int engine_run_once(const optiq_slice * sl, void * blocks, optiq_report *
     oq_pinned_range pinned, pinned_S;
     oq_activation_tiles tiles;
     std::unique_ptr<oq_activation_tiles> tiles_delta;
-    const bool in_place = sl->A && !sl->source && streamed && activation_bytes >= (size_t(4) << 30) && !getenv("OPTIQ_NO_PIN") && pinned.acquire(sl->A, activation_bytes);
+    const bool in_place = sl->A && !sl->source && streamed && activation_bytes >= (size_t(4) << 30) && !optiq_env_flag("OPTIQ_NO_PIN") && pinned.acquire(sl->A, activation_bytes);
     if (streamed) CK(sl->A16 && !sl->A && !sl->source ? tiles.init16(sl->A16, T, n, tile_bytes) : tiles.init(sl->A, T, n, tile_bytes, in_place, sl->source));
     if (streamed && has_delta) {
         tiles_delta = std::make_unique<oq_activation_tiles>();
@@ -205,6 +208,7 @@ static int engine_run_once(const optiq_slice * sl, void * blocks, optiq_report *
     const int64_t TC = streamed ? tiles.capacity() : T;
     float *dX, *dE, *dD, *dt, *dc = nullptr, *dV = nullptr, *dA = nullptr, *dAd = nullptr, *dAc_own = nullptr, *dA2 = nullptr, *dEg = nullptr;
     double * dU2 = nullptr;           // with the pull: the sum of u^2 of every row (u = the part of the output error that comes from the input)
+    float * dVp = nullptr;            // the pull of a group: the linear term of kappa2 (sl->pull_v; dU2 is then sl->pull_c). dV of a group is the rest for the shrinkage
     uint16_t * dS = nullptr;          // at most 16 MiB of BF16 residual drift, packed as [token tile][row chunk]
     uint8_t * dFirst = nullptr;       // with the pull: the first tokens of the sequences
     uint8_t * dMask = nullptr;        // with the pull: the tokens of a row (a chunk of rows) that the tail did not bring inside its bound
@@ -550,6 +554,10 @@ static int engine_run_once(const optiq_slice * sl, void * blocks, optiq_report *
     DA(bq, nel); DA(bls, (size_t) R * nsb); DA(blm, (size_t) R * nsb); DA(bd, (size_t) R * nb * 2); DA(bdm, (size_t) R * nb * 2);
     DA(dB, (size_t) R * nb * F.blk_bytes); DA(dO, R * sizeof(robj));
     DA(dmask, R); DA(drows, R * 4); DA(dmaxg, R * 4); DA(dthr, R * 4);
+    // the saddle points of the two sides of every row where the objective found them last (k_objective starts its Newton there; 0: none yet)
+    float * dseed;
+    DA(dseed, (size_t) R * 2 * 4);
+    CK(cudaMemset(dseed, 0, (size_t) R * 2 * 4));
     const stp cur = { dq, dls, dlm, dd, ddm }, best = { bq, bls, blm, bd, bdm };
     std::vector<robj> hO(R), hB(R);
 
@@ -557,36 +565,11 @@ static int engine_run_once(const optiq_slice * sl, void * blocks, optiq_report *
     int32_t * dtok = nullptr;
     uint8_t * dinm = nullptr;
     float *omaxp = nullptr, *omaxn = nullptr;
-    double * osq = nullptr;
+    double * osq = nullptr, * osum = nullptr, * ocount = nullptr;
     float * Gd = grp ? grp->D : nullptr;
     auto unpack_start = [&](int si) -> int {
         CK(cudaMemcpy(dB, sl->starts[si], (size_t) R * nb * F.blk_bytes, cudaMemcpyHostToDevice));
         k_unpack<<<nblk(R * nb, 128), 128>>>(dB, F, R * nb, cur);
-        if (getenv("OPTIQ_CHECK_START")) {          // the error of the unpacked start on the device against the weights rebuilt on the host
-            k_err<<<nblk((int64_t) nel), 256>>>(dX, n, F, (int64_t) nel, cur, dE);
-            optiq_buffer<float> e_dev(nel);
-            CK(cudaMemcpy(e_dev.data(), dE, nel * 4, cudaMemcpyDeviceToHost));
-            double worst = 0, ref = 0;
-            int64_t nbad = 0;
-            std::vector<int64_t> bad_rows;
-            auto h16 = [](uint16_t v) { __half_raw hr; hr.x = v; return __half2float(__half(hr)); };
-            const uint8_t * blk = (const uint8_t *) sl->starts[si];
-            for (int64_t row = 0; row < R; ++row) for (int64_t b = 0; b < nb; ++b) {
-                uint8_t qh[256], lsh[16], lmh[16];
-                uint16_t dh_, dmh_;
-                oq_unpack(F.type, blk + ((size_t) row * nb + b) * F.blk_bytes, qh, lsh, lmh, &dh_, &dmh_);
-                for (int e = 0; e < QK; ++e) {
-                    const int j = e >> F.sbs;
-                    const float w = h16(dh_) * (float) ((int) lsh[j] - F.offs) * oq_value(F, qh[e]) - h16(dmh_) * (float) lmh[j];
-                    const int64_t i = row * n + b * QK + e;
-                    const double diff = std::fabs(e_dev[i] - (w - sl->x[i]));
-                    if (diff > 1e-4) { if (nbad < 4) fprintf(stderr, "optiq-engine: CHECK row %lld block %lld weight %d: host q %d ls %d, error device %.5f host %.5f\n", (long long) row, (long long) b, e, (int) qh[e], (int) lsh[e >> F.sbs], e_dev[i], w - sl->x[i]); ++nbad; if (!bad_rows.empty() && bad_rows.back() == row) {} else bad_rows.push_back(row); }
-                    worst = std::max(worst, diff);
-                    ref = std::max(ref, (double) std::fabs(sl->x[i]));
-                }
-            }
-            fprintf(stderr, "optiq-engine: CHECK start %d type %d: largest |error on the device - error on the host| %.3e (largest |x| %.3e), %lld of %lld weights differ, in %zu rows (the first: %lld)\n", si, F.type, worst, ref, (long long) nbad, (long long) nel, bad_rows.size(), bad_rows.empty() ? -1LL : (long long) bad_rows[0]);
-        }
         return 0;
     };
     // G[rows][tok] += alpha c (A E') for the error E of the current state
@@ -613,8 +596,13 @@ static int engine_run_once(const optiq_slice * sl, void * blocks, optiq_report *
         }
     } group_guard;
     if (grp) {
-        DA(dtok, T * 4); DA(dinm, TO); DA(omaxp, R * 4); DA(omaxn, R * 4); DA(osq, R * 8);
+        DA(dtok, T * 4); DA(dinm, TO); DA(omaxp, R * 4); DA(omaxn, R * 4); DA(osq, R * 8); DA(osum, R * 8); DA(ocount, R * 8);
         if (rho > 0) DA(dV, nel * 4);
+        if (sl->pull_v) {
+            DA(dVp, nel * 4); DA(dU2, (size_t) R * 8);
+            CK(cudaMemcpy(dVp, sl->pull_v, nel * 4, cudaMemcpyHostToDevice));
+            CK(cudaMemcpy(dU2, sl->pull_c, (size_t) R * 8, cudaMemcpyHostToDevice));
+        }
         CK(cudaMemcpy(dtok, sl->tok, T * 4, cudaMemcpyHostToDevice));
         CK(cudaMemset(dinm, 0, TO));
         k_mark<<<nblk(T), 256>>>(dinm, dtok, T);
@@ -623,7 +611,7 @@ static int engine_run_once(const optiq_slice * sl, void * blocks, optiq_report *
         if (group_add_state(-1.0f)) return -1;            // the slice leaves the group
         group_guard.undo = [&]() -> int { if (unpack_start(0)) return -1; return group_add_state(1.0f); };
         group_guard.armed = true;
-        k_out_stats<256><<<(unsigned) R, 256>>>(Gd, TO, dinm, omaxp, omaxn, osq);
+        k_out_stats<256><<<(unsigned) R, 256>>>(Gd, TO, dinm, omaxp, omaxn, osq, osum, ocount);
         // v = (c o A)' rest / TO, rest = what the group holds on the slice tokens
         const float a = 1.0f / (float) TO;
         for (int64_t r0 = 0; dV && r0 < R; r0 += RC) {
@@ -652,14 +640,20 @@ static int engine_run_once(const optiq_slice * sl, void * blocks, optiq_report *
         // the distance is read again for every chunk of rows, twice a call, as strided rows: from pinned pages the DMA engine
         // reads it directly (from pageable ones the driver stages every piece); a range another slice holds stays as it is
         const size_t s_bytes = sl->S ? (size_t(T - 1) * sl->S_ld + R) * 2 : 0;
-        if (s_bytes >= (size_t(64) << 20) && !getenv("OPTIQ_NO_PIN")) pinned_S.acquire(sl->S, s_bytes);
+        if (s_bytes >= (size_t(64) << 20) && !optiq_env_flag("OPTIQ_NO_PIN")) pinned_S.acquire(sl->S, s_bytes);
         if (sl->first) { DA(dFirst, (size_t) T); CK(cudaMemcpy(dFirst, sl->first, (size_t) T, cudaMemcpyHostToDevice)); }
     }
 
-    // E: the error rows of the launch (the ones D was built from); with the pull their energy gets the rest of the output error of the upstream
-    auto objective = [&](int64_t r0, int64_t rc, const int * rowmap, robj * out, const float * tv, const float * E) {
-        k_objective<256><<<(unsigned) rc, 256>>>(dD, T, TO, tv, out, Gd, TO, dinm, omaxp, omaxn, osq, rowmap, r0);
-        if (dU2) k_pull_k2<<<(unsigned) rc, 128>>>(E, n, dV, rowmap, r0, dU2, TO, out);
+    // E: the error rows of the launch (the ones D was built from); with the pull their energy gets the rest of the output error of the upstream.
+    // write_seed: no row is twice in the launch (the probes of the line search, which are, only read the saddle points of their rows)
+    auto objective = [&](int64_t r0, int64_t rc, const int * rowmap, robj * out, const float * tv, const float * E, bool write_seed = true) {
+        if (repair) {
+            k_repair_objective<<<(unsigned) rc, 256>>>(dD, T, TO, tv, out, omaxp, omaxn, osq, rowmap, r0);
+            return;
+        }
+        k_objective<256><<<(unsigned) rc, 256>>>(dD, T, TO, tv, out, Gd, TO, dinm, omaxp, omaxn, osq, osum, ocount,
+                                                 dseed, write_seed ? 1 : 0, rowmap, r0);
+        if (dU2) k_pull_k2<<<(unsigned) rc, 128>>>(E, n, grp ? dVp : dV, rowmap, r0, dU2, TO, out);
     };
     // D of rows [r0, r0 + rc) of the current error (dE) into dD, or of the rows rowmap[0, rc) (device list)
     auto build_D = [&](int64_t r0, int64_t rc, const int * rowmap, bool from_cur = false, vjp_timing * timing = nullptr) -> int {
@@ -751,11 +745,11 @@ static int engine_run_once(const optiq_slice * sl, void * blocks, optiq_report *
                     if (gemm_D(A + size_t(off) * n, tt, n, W, rows, dRayQ, tt)) return -1;
                     if (gemm_D(Ad, tt, n, W, rows, dRayU, tt)) return -1;
                     if (after_tail && gemm_D(A + size_t(off) * n, tt, n, dE + size_t(r0) * n, rows, dRayTail, tt)) return -1;
-                    k_pull_ray_masked<<<dim3((unsigned) tt, (unsigned) (rows / head)), 128>>>(
+                    k_pull_ray_masked<<<dim3((unsigned) tt, (unsigned) (rows / head)), OQ_RAY_NT>>>(
                         dRayQ, dRayU, after_tail ? dRayTail : nullptr, dRayKeep,
                         tt, head, sl->pull_rms_eps, t0, r0, dt, dc, dFirst,
                         dRayActive ? dRayActive + r0 / head : nullptr, dCount);
-                    k_pull_ray_stats<<<(unsigned) rows, 256>>>(dRayU, tt, t0, dc, dU2 + r0);
+                    k_pull_ray_stats<<<(unsigned) rows, OQ_RAY_STATS_NT>>>(dRayU, tt, t0, dc, dU2 + r0);
                     const float beta = t0 ? 1.0f : 0.0f;
                     CB(cublasSgemm(blas(), CUBLAS_OP_N, CUBLAS_OP_N, n, (int) rows, (int) tt,
                         &a, A + size_t(off) * n, n, dRayU, (int) tt, &beta, dV + size_t(r0) * n, n));
@@ -765,6 +759,7 @@ static int engine_run_once(const optiq_slice * sl, void * blocks, optiq_report *
         });
     };
 
+    // BEGIN mathematical exposition (OptiQ-RG-1.0, Section 3, copyright 2026 Ivan K).
     // The pull to the vanilla output of every row, u = c W Ad' ([row][token]): its sum of squares (dU2) and the linear term of kappa2 it adds,
     // v = (c A)' u / TO (dV), built as for a member of a group (there the rest of the group is that part). A token is left out of the pull of a row when
     //  - the pull alone puts it beyond t_r, the bound of the tail of the row (the size of its bf16 output): no weight of this tensor takes back an
@@ -772,6 +767,7 @@ static int engine_run_once(const optiq_slice * sl, void * blocks, optiq_report *
     //    searched (after_tail),
     //  - its own error is still beyond t_r: the tail could not bring it inside, and the energy will not.
     // Both are the bound the search already has: no constant. The error of the state in dE is the one the second rule looks at
+    // END mathematical exposition.
     auto build_pull = [&](bool after_tail) -> int {
         if (!has_delta && !sl->S) return 0;
         const float a = 1.0f / (float) TO;
@@ -818,7 +814,8 @@ static int engine_run_once(const optiq_slice * sl, void * blocks, optiq_report *
         }
         return 0;
     };
-    auto better = [](const robj & a, const robj & b) {          // lexicographic: J, then kappa2
+    auto better = [&](const robj & a, const robj & b, int64_t row) {  // lexicographic: J, then kappa2
+        if (repair && !(a.k2 <= (sl->repair_k2 ? sl->repair_k2[row] : b.k2) && a.dmax <= b.dmax)) return false;
         const bool ia = std::isinf(a.J) && a.J < 0, ib = std::isinf(b.J) && b.J < 0;
         if (ia != ib) return ia;
         if (!ia && a.J != b.J) return a.J < b.J - 1e-9 * fabs(b.J);
@@ -863,7 +860,7 @@ static int engine_run_once(const optiq_slice * sl, void * blocks, optiq_report *
             continue;
         }
         std::vector<int> take;
-        for (int64_t r = 0; r < R; ++r) if (better(hO[r], hB[r])) { hB[r] = hO[r]; take.push_back((int) r); }
+        for (int64_t r = 0; r < R; ++r) if (better(hO[r], hB[r], r)) { hB[r] = hO[r]; take.push_back((int) r); }
         if (verbose) fprintf(stderr, "optiq-engine: start %d better than the first one on %zu of %lld rows\n", si, take.size(), (long long) R);
         if (copy_to_best(take)) return -1;
     }
@@ -883,8 +880,9 @@ static int engine_run_once(const optiq_slice * sl, void * blocks, optiq_report *
     rep->j_model_rows = rep->j_retired_rows = 0;
     optiq_progress tail_progress(progress_scope, "tail J", 64, show_progress && rep->start_broken > 0, "iterations", 0, {}, true);
     // OPTIQ_SEQ_SEARCH evaluates probes individually; otherwise a packet of probes shares a pass over A.
-    const bool seq_search = getenv("OPTIQ_SEQ_SEARCH") != nullptr;
-    const bool j_exact = getenv("OPTIQ_J_EXACT") != nullptr;
+    const bool seq_search = optiq_env_flag("OPTIQ_SEQ_SEARCH");
+    const bool j_exact = optiq_env_flag("OPTIQ_J_EXACT");
+    if (j_exact && !F.grid) optiq_env_ignored("OPTIQ_J_EXACT", "only the grid I-quants have units whose candidates it evaluates on the tokens");
     const bool need_diag_j = diag_j;
     std::vector<uint8_t> j_retired(R, 0);                  // local to this call; a later expert sweep has a different rest
     auto restore_j = [&](const int * rows, int count) -> int {
@@ -893,13 +891,14 @@ static int engine_run_once(const optiq_slice * sl, void * blocks, optiq_report *
         return 0;
     };
     // Stop after OPTIQ_J_STALL iterations without a new minimum broken-row count (0 disables this limit).
-    const int j_stall = getenv("OPTIQ_J_STALL") ? atoi(getenv("OPTIQ_J_STALL")) : 4;
+    const int j_stall = repair ? 0 : (int) optiq_env_int("OPTIQ_J_STALL", 4, 0, 1 << 20);
+    const int tail_steps = repair ? 12 : 64;
     size_t best_count = SIZE_MAX;
     int stall = 0;
     // the grid types: with the moves of the units, every iteration also proposes the joint move of every sub-block (ls and entries together), from
     // the same pass over A; a sub-block takes the one of the two that the model rates higher (k_grid_j_arbiter)
     const bool joint_on = F.grid;
-    for (int it = 0; it < 64; ++it) {
+    for (int it = 0; it < tail_steps; ++it) {
         std::vector<int> brk;
         size_t broken_count = 0;
         for (int64_t r = 0; r < R; ++r) if (broken(hB[r])) {
@@ -912,7 +911,7 @@ static int engine_run_once(const optiq_slice * sl, void * blocks, optiq_report *
         if (broken_count < best_count) { best_count = broken_count; stall = 0; }
         else if (j_stall > 0 && ++stall >= j_stall) break;
         if (brk.empty()) break;
-        if (grp && !getenv("OPTIQ_J_ALLROWS")) {
+        if (grp) {
             // A member changes the error only on the tokens of its slice, while a row of the group is broken by its worst token of
             // the whole group. A broken row with no violating token in the slice cannot be mended by any move here: the member
             // whose slice holds the violator does it. Only the rows with a violator in the slice are searched.
@@ -1040,7 +1039,8 @@ static int engine_run_once(const optiq_slice * sl, void * blocks, optiq_report *
                 // after it as well (D holds all the tokens), and the gradient on the inputs of the tile is the adjoint of the taps applied to them
                 const int64_t ext = taps ? std::min<int64_t>(count + taps->K - 1, T - first) : count;
                 dim3 grid(unsigned(std::min<int64_t>((ext + 255) / 256, 2048)), unsigned(bc));
-                k_tilt_weights<<<grid, 256>>>(dD, ext, TO, dlo, dW1, dW2, T, first);
+                if (repair) k_repair_weights<<<grid, 256>>>(dD, ext, TO, dt, drows + b0, dW1, dW2, T, first, sl->repair_k2 ? 0.0f : 1.0f);
+                else k_tilt_weights<<<grid, 256>>>(dD, ext, TO, dlo, dW1, dW2, T, first);
                 if (dc) {
                     k_scale_rows_by<<<nblk(int64_t(bc) * ext), 256>>>(dW1, ext, bc, dc + first);
                     k_scale_rows_by<<<nblk(int64_t(bc) * ext), 256>>>(dW2, ext, bc, dc + first);
@@ -1092,7 +1092,7 @@ static int engine_run_once(const optiq_slice * sl, void * blocks, optiq_report *
         dim3 gm((n + 255) / 256, nr);
         // the codes move one element at a time; the grid types move units of 8 weights (the best move of every unit is in dug / duc)
         auto j_gain_launch = [&]() {
-            if (!F.grid) { k_j_maxgain<<<gm, 256>>>(drows, nr, n, F, dGJ, dHJ, dq, dls, dd, dmaxg); return; }
+            if (!F.grid) { k_j_maxgain<<<gm, 256>>>(drows, nr, n, F, dGJ, dHJ, dq, dls, dd, dmaxg, repair); return; }
             k_grid_j_maxgain<<<(unsigned) nr, 128>>>(nr, nunit_j, dug, dmaxg);
             if (joint_on) k_grid_j_maxgain<<<(unsigned) nr, 128>>>(nr, nsb_j, dugs, dmaxg);
         };
@@ -1100,7 +1100,7 @@ static int engine_run_once(const optiq_slice * sl, void * blocks, optiq_report *
         // Keep those arrays in place: rebuilding them would change the proposed moves.
         auto j_moves_launch = [&](const int * active = nullptr, int count = 0) {
             const int launch_rows = active ? count : nr;
-            if (!F.grid) { k_j_moves<<<dim3((n + 255) / 256, launch_rows), 256>>>(drows, nr, n, F, dGJ, dHJ, dthr, dmaxg, dq, dls, dd, active); return; }
+            if (!F.grid) { k_j_moves<<<dim3((n + 255) / 256, launch_rows), 256>>>(drows, nr, n, F, dGJ, dHJ, dthr, dmaxg, dq, dls, dd, repair, active); return; }
             if (joint_on) {
                 #define OQ_JJ(T_) k_grid_j_jmoves<T_, 128><<<(unsigned) launch_rows, 128>>>(drows, nr, n, F, dthr, dmaxg, dq, dls, dugs, duls, dje, active)
                 switch (F.type) {
@@ -1142,7 +1142,7 @@ static int engine_run_once(const optiq_slice * sl, void * blocks, optiq_report *
                 for (int k = 0; k < nr; ++k) {
                     if (done[k]) continue;
                     const int r = brk[k];
-                    if (better(hO[r], hB[r])) { hB[r] = hO[r]; keep.push_back(r); done[k] = 1; any = true; }
+                    if (better(hO[r], hB[r], r)) { hB[r] = hO[r]; keep.push_back(r); done[k] = 1; any = true; }
                     else { thr[k] = 1.0f - 0.5f * (1.0f - thr[k]); pending = pending || thr[k] < 1.0f - 1.0f / 4096; }
                 }
                 if (copy_to_best(keep)) return -1;
@@ -1201,7 +1201,7 @@ static int engine_run_once(const optiq_slice * sl, void * blocks, optiq_report *
                     if (compute_D(dEc + size_t(s0) * n, rc, dD, T)) return -1;
                     apply_taps(dD, rc, dmapc + s0, 0);
                     if (dc || grp) k_finish<<<nblk(rc * T), 256>>>(dD, T, rc, dc, Gd, dtok, TO, dmapc + s0, 0);
-                    objective(0, rc, dmapc + s0, dOl, dt, dEc + size_t(s0) * n);
+                    objective(0, rc, dmapc + s0, dOl, dt, dEc + size_t(s0) * n, false);
                     std::vector<robj> ol(rc);
                     CK(cudaMemcpy(ol.data(), dOl, rc * sizeof(robj), cudaMemcpyDeviceToHost));
                     for (int64_t k = 0; k < rc; ++k) hOc[size_t(s0 + k)] = ol[k];
@@ -1213,7 +1213,7 @@ static int engine_run_once(const optiq_slice * sl, void * blocks, optiq_report *
                     const int r = brk[k];
                     for (int cc = 0; cc < cn; ++cc) {
                         const robj & o = hOc[size_t(cc) * na + a];
-                        if (better(o, hB[r])) { hB[r] = o; chosen[k] = c0 + cc; keep.push_back(r); any = true; break; }
+                        if (better(o, hB[r], r)) { hB[r] = o; chosen[k] = c0 + cc; keep.push_back(r); any = true; break; }
                     }
                 }
                 rep->j_iters += cn;
@@ -1356,7 +1356,7 @@ static int engine_run_once(const optiq_slice * sl, void * blocks, optiq_report *
     // BEGIN mathematical exposition (OptiQ-RG-1.0, Section 3, copyright 2026 Ivan K).
     // The curvature of a row with a factor of its tokens is its own: sum_t c_t^2 kappa_r(t)^2 a_t a_t' / TO, where kappa_r closes the activation on the tokens the row
     // is not read on and the shared curvature counts all of them. A shared one times a scalar (the mean square of kappa_r) proposes steps that the exact output error
-    // refuses, and the search stalls (a row of relu^2 got 119% of the error of a search that ignores the factor, against 52% with its own blocks). The blocks of
+    // refuses, and the search stalls. The blocks of
     // the sub-blocks (where the code and multiplier moves are made and g is brought up to date) are made exactly, as the blocks of the Hessian of the tail are: the
     // products of the pairs of inputs of a sub-block (k_sub_pairs) and one GEMM with the weights of the tokens of the rows. The super-blocks (the line search of the fp16
     // scale and min) keep the shared curvature times the mean square: with exact ones the search found the same.
@@ -1365,7 +1365,7 @@ static int engine_run_once(const optiq_slice * sl, void * blocks, optiq_report *
     if (fac) {
         const int SBn = F.SB, NPn = SBn * (SBn + 1) / 2;
         float * dPair;
-        const int64_t piece_cap = getenv("OPTIQ_PAIR_TOKENS") ? atoll(getenv("OPTIQ_PAIR_TOKENS")) : INT64_MAX;       // (tests: a small piece, many of them)
+        const int64_t piece_cap = optiq_env_int("OPTIQ_PAIR_TOKENS", INT64_MAX, 1);       // (tests: a small piece, many of them)
         const int64_t piece = std::max<int64_t>(1, std::min<int64_t>(std::min<int64_t>(T, piece_cap), (size_t(64) << 20) / (size_t(NPn) * 4)));
         DA(dGrow, size_t(R) * nsb * NPn * 4); DA(dPair, size_t(piece) * NPn * 4);
         const float inv = 1.0f / (float) TO;
@@ -1398,8 +1398,8 @@ static int engine_run_once(const optiq_slice * sl, void * blocks, optiq_report *
     // factors and the rest of the group, and it needs the inputs only (eval_vjp, in the block descent below).
     // END mathematical exposition.
     rep->passes = 0;
-    const int max_moves = getenv("OPTIQ_MAXMOVES") ? atoi(getenv("OPTIQ_MAXMOVES")) : 1 << 22;
-    const int max_block_iters = getenv("OPTIQ_BD_ITERS") ? atoi(getenv("OPTIQ_BD_ITERS")) : 600;
+    const int max_moves = (int) optiq_env_int("OPTIQ_MAXMOVES", 1 << 22, 0, INT_MAX);
+    const int max_block_iters = (int) optiq_env_int("OPTIQ_BD_ITERS", 600, 0, 1 << 20);
     const int pass_limit = std::max(1, max_block_iters);
     optiq_progress descent_progress(progress_scope, "kappa2", pass_limit, show_progress, "passes", 0, {}, true);
     // Every iteration proposes independent moves from the accepted gradient. The exact output
@@ -1432,16 +1432,20 @@ static int engine_run_once(const optiq_slice * sl, void * blocks, optiq_report *
         DA(sub_trial.lm, size_t(R) * nsb);
         if (F.grid) DA(grid_gradient, nel * sizeof(float));
         const int max_it = folded_search ? std::min(max_block_iters, 48) : max_block_iters;
-        const int maxm = getenv("OPTIQ_BD_LOCAL") ? atoi(getenv("OPTIQ_BD_LOCAL")) : 48;        std::vector<int> moves(R), act, changed, acc, rej, refresh, keep;
+        const int maxm = (int) optiq_env_int("OPTIQ_BD_LOCAL", 48, 1, 4096);
+        if (F.grid) optiq_env_ignored("OPTIQ_BD_LOCAL", "the grid I-quants move whole units, not codes of a sub-block");
+        std::vector<int> moves(R), act, changed, acc, rej, refresh, keep;
         changed.reserve(R);
         std::array<std::vector<float>, 2> theta{std::vector<float>(R), std::vector<float>(R)};
         std::vector<int64_t> accepted_moves(R);
+        std::vector<double> window_gain(R, 0.0), window_prev(R, 0.0);        // what a row gained in the last window of 8 iterations (a cycle of the tiers) and in the one before
+        int64_t retired_early = 0;
         std::vector<uint8_t> exhausted(R, 0), cached(R, 0), mk(R);
         std::vector<bd_packet> packets(R);
         std::vector<float> tol(R);
         k_bd_energy_floor<<<(unsigned) R, 128>>>(n, QK, dX, dGb, super_stride, dWmix, tap_pairs, dfloor);
         auto update_tolerance = [&](const int * rows, unsigned count) -> int {
-            k_bd_tolerance<<<count, 128>>>(n, F, dX, dG0, dV, dfloor, rows, cur, dtol);
+            k_bd_tolerance<<<count, 128>>>(n, F, dX, dG0, dVp ? dVp : dV, dfloor, rows, cur, dtol);
             CK(cudaMemcpy(tol.data(), dtol, R * sizeof(float), cudaMemcpyDeviceToHost));
             return 0;
         };
@@ -1495,8 +1499,8 @@ static int engine_run_once(const optiq_slice * sl, void * blocks, optiq_report *
                     return 0;
                 })) return -1;
                 if (dDiagonal) k_regularize_vjp<<<nblk(count_rows * n), 256>>>(dGt, dEg, rows, count_rows * n, n, dDiagonal, grp ? dV : nullptr, rho);
-                // Dense pull adds a fixed linear term after clipping. Group drift is already in D.
-                k_scatter_rows<<<nblk(count_rows * n), 256>>>(dG0, dGt, rows, count_rows, n, dU2 ? dV : nullptr);
+                // The pull adds a fixed linear term after clipping: the dense one (dV), or the clipped pull of the group (dVp; the rest of the group is in D)
+                k_scatter_rows<<<nblk(count_rows * n), 256>>>(dG0, dGt, rows, count_rows, n, dU2 ? (grp ? dVp : dV) : nullptr);
             }
             CK(cudaGetLastError());
             if (timing) {
@@ -1532,7 +1536,8 @@ static int engine_run_once(const optiq_slice * sl, void * blocks, optiq_report *
         // The model of a batch of moves is the exact quadratic of the objective, f(e + d) - f(e) = 2 d'g + d'Gd, with the Gram matrix G of the inputs (n x n, made once in a
         // pass over the tokens) wherever it fits the workspace: a batch costs a product with G, R n^2, and not the R n T of a pass over the tokens, and the model is not a
         // random sketch of rank 512 (which loses the directions of a wide row). Without the room, or with the shrinkage of a short sample, the sketch.
-        const bool gram_mode = folded_search && rho == 0 && size_t(n) * n * 4 <= budget / 6 && !getenv("OPTIQ_FOLD_SKETCH");
+        const bool gram_mode = folded_search && rho == 0 && size_t(n) * n * 4 <= budget / 6 && !optiq_env_flag("OPTIQ_FOLD_SKETCH");
+        if (!folded_search) optiq_env_ignored("OPTIQ_FOLD_SKETCH", "this slice is not searched in the folded form");
         float * dGfull = nullptr;
         if (folded_search) {
             DA(dAnchor, nel * sizeof(float)); DA(dAnchorGrad, nel * sizeof(float));
@@ -1703,9 +1708,10 @@ static int engine_run_once(const optiq_slice * sl, void * blocks, optiq_report *
             acc.clear(); rej.clear(); keep.clear();
             for (int r : act) {
                 if (!moves[r]) { exhausted[r] |= 1 << tier; continue; }
-                if (!fold && better(hO[r], hB[r])) { hB[r] = hO[r]; keep.push_back(r); }
+                if (!fold && better(hO[r], hB[r], r)) { hB[r] = hO[r]; keep.push_back(r); }
                 if (k2_better(r)) {
                     const double gain = hK[r].k2 - hO[r].k2;
+                    window_gain[r] += gain;
                     hK[r] = hO[r];                    acc.push_back(r);
                     cached[r] = 0;
                     accepted_moves[r] += moves[r];
@@ -1737,6 +1743,26 @@ static int engine_run_once(const optiq_slice * sl, void * blocks, optiq_report *
                 if (set_mask(rej)) return -1;
                 k_copy_rows<<<(unsigned) R, 256>>>(dmask_b, n, nsb, QK, cur, kbest);                // kbest -> cur
             }
+            // BEGIN mathematical exposition (OptiQ-RG-1.0, Section 3, copyright 2026 Ivan K).
+            // The early exit of a row. The descent only goes down, and f is a quadratic of the sample mean of D^2 over TO tokens, so what a row can still gain
+            // is R = f - f* = (e - e*)' G (e - e*), the energy m of the rest of its way to the minimum (m = (1 / TO) sum_t dD_t^2 for the change dD of the
+            // output). A gain of the sample is f(e) - f(e + de) = (1 / TO) sum_t (2 D_t dD_t + dD_t^2); with the kurtosis of D over the tokens about 4
+            // (3 for a Gaussian) its standard error is about 2 sqrt(f m / TO): a rest R = m below it,
+            // R <= 4 f / TO, cannot be told from the noise of the sample. R itself is estimated from the gains of the windows (the tiers go round every
+            // 8 iterations): with the ratio rho = G_k / G_(k-1) < 1 of the last two, the geometric tail G_k rho / (1 - rho). It is an estimate, not a bound:
+            // the gains of a quadratic decay ever more slowly (rho grows toward the rate of its slowest mode), so the true rest is larger.
+            // A row whose gains do not decay (rho >= 1) is never stopped
+            // END mathematical exposition.
+            if ((it & 7) == 7) for (int64_t r = 0; r < R; ++r) {
+                const double g = window_gain[r], p = window_prev[r];
+                window_gain[r] = 0.0;
+                if (exhausted[r] == 3) continue;
+                window_prev[r] = g;
+                const double level = fold ? hB[r].k2 + hK[r].k2 : hK[r].k2;         // (the folded model counts from the start state: its objective is the change)
+                if (!(g > 0 && p > 0 && g < p && level > 0)) continue;
+                const double rho = g / p;
+                if (g * rho / (1.0 - rho) <= 4.0 * level / (double) TO) { exhausted[r] = 3; ++retired_early; }
+            }
             CK(cudaGetLastError());
         }
         return 0;
@@ -1747,7 +1773,7 @@ static int engine_run_once(const optiq_slice * sl, void * blocks, optiq_report *
         if (folded_search) {
             if (eval()) return -1;
             keep.clear();
-            for (int64_t r = 0; r < R; ++r) if (better(hO[r], hB[r])) {
+            for (int64_t r = 0; r < R; ++r) if (better(hO[r], hB[r], r)) {
                 hB[r] = hO[r];
                 keep.push_back((int) r);
             }
@@ -1757,7 +1783,7 @@ static int engine_run_once(const optiq_slice * sl, void * blocks, optiq_report *
             // The exact polish: the folded model ranks the moves of a batch and misses what the sketch leaves out, so from the best state a few steps are
             // taken on the exact output, as the long search does (OPTIQ_BD_POLISH iterations, 0: none). Every row starts again with its exact objective and gradient.
             // (none with the exact Gram: its model is the objective itself, up to the fixed linear term of a clipped pull and the tail of broken tokens)
-            const int polish = getenv("OPTIQ_BD_POLISH") ? atoi(getenv("OPTIQ_BD_POLISH")) : (gram_mode ? 0 : 16);
+            const int polish = (int) optiq_env_int("OPTIQ_BD_POLISH", gram_mode ? 0 : 16, 0, 1 << 20);
             if (polish > 0) {
                 if (load_best()) return -1;
                 std::fill(mk.begin(), mk.end(), 1);
@@ -1789,9 +1815,9 @@ static int engine_run_once(const optiq_slice * sl, void * blocks, optiq_report *
             for (auto & e : ev) cudaEventDestroy(e);
         }
         dfree(kq); dfree(kls); dfree(klm); dfree(kd); dfree(kdm);
-        if (verbose) fprintf(stderr, "optiq-engine: block descent: %d iterations, row steps accepted %lld, rejected %lld, rows done %lld of %lld, forward/adjoint row evaluations %lld/%lld\n", it,
+        if (verbose) fprintf(stderr, "optiq-engine: block descent: %d iterations, row steps accepted %lld, rejected %lld, rows done %lld of %lld (%lld of them stopped early), forward/adjoint row evaluations %lld/%lld\n", it,
                              (long long) n_acc, (long long) n_rej, (long long) std::count(exhausted.begin(), exhausted.end(), (uint8_t) 3),
-                             (long long) R, (long long) forward_rows, (long long) adjoint_rows);
+                             (long long) R, (long long) retired_early, (long long) forward_rows, (long long) adjoint_rows);
         dfree(sub_trial.q); dfree(sub_trial.ls); dfree(sub_trial.lm); dfree(grid_gradient);
         dfree(dScaleU); dfree(dScaleGu);
         dfree(dGt); dfree(dtol); dfree(dfloor); dfree(dtheta); dfree(dgain[0]); dfree(dgain[1]); dfree(dcand);
@@ -1799,17 +1825,75 @@ static int engine_run_once(const optiq_slice * sl, void * blocks, optiq_report *
         dfree(dAnchor); dfree(dAnchorGrad); dfree(dSketch); dfree(dProxy); dfree(dProxyDiag); dfree(dProxyValue); dfree(dGfull);
         return 0;
     };
-    if (batched_descent()) return -1;
+    if (!repair && batched_descent()) return -1;
     descent_progress.finish();
     if (verbose) fprintf(stderr, "optiq-engine: phase 2 %.3f s, %d passes\n", since(t_p2), rep->passes);
 
     if (load_best()) return -1;
+    const int hc_requested = (int) optiq_env_int("OPTIQ_TQ_HC", 16, 0, 256);
+    const bool hc_type = F.type == OQ_TQ1_0 || F.type == OQ_TQ2_0;
+    if (hc_requested && (!hc_type || repair)) optiq_env_ignored("OPTIQ_TQ_HC", hc_type ? "a repair sweep does not refit the trits" : "only the ternary types TQ1_0 and TQ2_0 have a gate on a trit");
+    const int hc_steps = !repair && hc_type ? hc_requested : 0;
+    if (hc_steps) {
+        const auto t_hc = clk();
+        const size_t live = allocations.external + allocations.allocated;
+        const size_t left = live < budget ? budget - live : 0;
+        const size_t bytes_per_row = size_t(n) * (2 * sizeof(float) + sizeof(float2));
+        const int64_t hc_rows = std::min<int64_t>(RC, left / bytes_per_row);
+        if (hc_rows > 0) {
+            float * logits, * gradient;
+            float2 * moments;
+            DA(logits, size_t(hc_rows) * n * sizeof(float));
+            DA(gradient, size_t(hc_rows) * n * sizeof(float));
+            DA(moments, size_t(hc_rows) * n * sizeof(float2));
+            const float inv = 1.0f / (float) TO;
+            const float * pull = dU2 ? (grp ? dVp : dV) : nullptr;
+            for (int64_t r0 = 0; r0 < R; r0 += hc_rows) {
+                const int64_t rc = std::min(hc_rows, R - r0);
+                const int64_t count = rc * n;
+                const size_t offset = size_t(r0) * n;
+                const uint64_t draw_offset = uint64_t(offset);
+                const __half * scales = dd + r0 * nb;
+                for (int step = 0; step < hc_steps; ++step) {
+                    k_tq_hc_sample<<<nblk(count), 256>>>(dX + offset, dq + offset, scales, count, draw_offset, step, logits, dE + offset);
+                    if (build_D(r0, rc, nullptr)) return -1;
+                    // The gradient of half the output energy, with the same linear
+                    // operators and clipped pull as the discrete objective.
+                    if (dc) k_scale_rows_by<<<nblk(rc * T), 256>>>(dD, T, rc, dc);
+                    if (dRowc) k_row_factor<<<nblk(rc * T), 256>>>(dD, T, T, rc, dRowc, T, nullptr, r0, 0);
+                    if (taps) k_tap_fir_adj<<<(unsigned) rc, 256>>>(dD, T, T, 0, taps->seq, dTapW, taps->K, nullptr, r0);
+                    if (each_A([&](const float * A, int64_t first, int64_t tokens) -> int {
+                        const float beta = first ? 1.0f : 0.0f;
+                        CB(cublasSgemm(blas(), CUBLAS_OP_N, CUBLAS_OP_N, n, (int) rc, (int) tokens, &inv, A, n,
+                                       dD + first, (int) T, &beta, gradient, n));
+                        return 0;
+                    })) return -1;
+                    k_tq_hc_update<<<nblk(count), 256>>>(dX + offset, dq + offset, scales, count, draw_offset, step,
+                                                        gradient, pull ? pull + offset : nullptr, logits, moments);
+                }
+                k_tq_hc_harden<<<nblk(count), 256>>>(dX + offset, scales, count, logits, dq + offset);
+            }
+            CK(cudaGetLastError());
+            dfree(logits); dfree(gradient); dfree(moments);
+            if (eval()) return -1;
+            std::vector<int> accepted;
+            for (int64_t r = 0; r < R; ++r) if (better(hO[r], hB[r], r)) {
+                hB[r] = hO[r];
+                accepted.push_back((int) r);
+            }
+            if (copy_to_best(accepted) || load_best()) return -1;
+            if (verbose) fprintf(stderr, "optiq-engine: TQ Hard-Concrete %d steps, kept %zu/%lld rows in %.3f s\n",
+                                 hc_steps, accepted.size(), (long long) R, since(t_hc));
+        } else if (verbose) {
+            fprintf(stderr, "optiq-engine: TQ Hard-Concrete skipped: workspace has no room for one row\n");
+        }
+    }
     k_pack<<<nblk(R * nb, 128), 128>>>(dB, F, R * nb, cur);
     CK(cudaMemcpy(blocks, dB, (size_t) R * nb * F.blk_bytes, cudaMemcpyDeviceToHost));
     if (grp) {
         group_guard.armed = false;                        // from here the group is changed by the final state: no way back
         if (group_add_state(1.0f)) return -1;             // the slice goes back into the group
-        if (getenv("OPTIQ_CHECK")) {
+        if (optiq_env_flag("OPTIQ_CHECK")) {
             // the group must hold exactly what the engine thinks the output is: kappa2 of the rows against the group
             double * ds;
             float * dm;
@@ -1817,27 +1901,31 @@ static int engine_run_once(const optiq_slice * sl, void * blocks, optiq_report *
             k_group_stats<256><<<(unsigned) R, 256>>>(Gd, TO, ds, dm);
             std::vector<double> s2(R);
             CK(cudaMemcpy(s2.data(), ds, (size_t) R * 8, cudaMemcpyDeviceToHost));
+            std::vector<robj> hc(R);
+            for (int64_t r = 0; r < R; ++r) hc[r].k2 = s2[r] / (double) TO;
+            if (dVp) {                                    // with the pull of the group: its part, from the final error (dE, made by group_add_state)
+                robj * dc2;
+                DA(dc2, R * sizeof(robj));
+                CK(cudaMemcpy(dc2, hc.data(), R * sizeof(robj), cudaMemcpyHostToDevice));
+                k_pull_k2<<<(unsigned) R, 128>>>(dE, n, dVp, nullptr, 0, dU2, TO, dc2);
+                CK(cudaMemcpy(hc.data(), dc2, R * sizeof(robj), cudaMemcpyDeviceToHost));
+                dfree(dc2);
+            }
             double worst = 0;
-            for (int64_t r = 0; r < R; ++r) worst = std::max(worst, fabs(s2[r] / (double) TO - hB[r].k2) / std::max(hB[r].k2, 1e-30));
+            for (int64_t r = 0; r < R; ++r) worst = std::max(worst, fabs(hc[r].k2 - hB[r].k2) / std::max(hB[r].k2, 1e-30));
             fprintf(stderr, "optiq-engine: group check, largest relative difference of kappa2 between the group and the engine %.3e\n", worst);
             dfree(ds); dfree(dm);
         }
     }
     CK(cudaStreamSynchronize(cudaStreamPerThread));
     rep->end_broken = 0; rep->k2 = 0; rep->dmax = 0;
-    if (const char * dump = getenv("OPTIQ_DUMP_BROKEN")) {            // debug: the rows that end broken, one index per line
-        if (FILE * f = fopen(dump, "w")) {
-            for (int64_t r = 0; r < R; ++r) if (broken(hB[r])) fprintf(f, "%lld %.6e\n", (long long) r, (double) hB[r].dmax);
-            fclose(f);
-        }
-    }
     for (int64_t r = 0; r < R; ++r) {
         rep->end_broken += broken(hB[r]);
         rep->k2 += hB[r].k2;
         rep->dmax = std::max(rep->dmax, (double) hB[r].dmax);
         if (sl->row_dmax) sl->row_dmax[r] = hB[r].dmax;
     }
-    dfree(dX); dfree(dE); dfree(dD); dfree(dt); dfree(dc); dfree(dV); dfree(dA2); dfree(dEg); dfree(dOl); dfree(dU2); dfree(dAc_own);
+    dfree(dX); dfree(dE); dfree(dD); dfree(dt); dfree(dc); dfree(dV); dfree(dVp); dfree(dA2); dfree(dEg); dfree(dOl); dfree(dU2); dfree(dAc_own);
     if (!keepA) dfree(dA);
     else {
         g_sh.id = sl->share_id; g_sh.dev = sl->device; g_sh.T = T; g_sh.n = n;
@@ -1849,7 +1937,7 @@ static int engine_run_once(const optiq_slice * sl, void * blocks, optiq_report *
     dfree(dq); dfree(dls); dfree(dlm); dfree(dd); dfree(ddm);
     dfree(bq); dfree(bls); dfree(blm); dfree(bd); dfree(bdm);
     dfree(dB); dfree(dO); dfree(dmask); dfree(drows); dfree(dmaxg); dfree(dthr);
-    dfree(dtok); dfree(dinm); dfree(omaxp); dfree(omaxn); dfree(osq);
+    dfree(dtok); dfree(dinm); dfree(omaxp); dfree(omaxn); dfree(osq); dfree(osum); dfree(ocount); dfree(dseed);
     if (keepA) {
         g_sh.dGs = dGs; g_sh.dGb = dGb; g_sh.sb = F.SB; g_sh.qk = QK;
         allocations.forget(dGs); allocations.forget(dGb);
@@ -1867,8 +1955,7 @@ static int engine_run_once(const optiq_slice * sl, void * blocks, optiq_report *
 extern "C" int optiq_engine_run(const optiq_slice * sl, void * blocks, optiq_report * rep) {
     oq_group_touched = false;
     const int attempts = sl && sl->group ? 3 : 4;
-    const char * fake = getenv("OPTIQ_TEST_OOM_ATTEMPTS");      // tests: the first attempts fail as if the device had no memory
-    const int fake_attempts = fake ? atoi(fake) : 0;
+    const int fake_attempts = (int) optiq_env_int("OPTIQ_TEST_OOM_ATTEMPTS", 0, 0, 8);      // tests: the first attempts fail as if the device had no memory
     double scale = 1.0;
     for (int attempt = 0; attempt < attempts; ++attempt) {
         oq_oom = false;

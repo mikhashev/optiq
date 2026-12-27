@@ -4,8 +4,9 @@
 
 #pragma once
 
-// OptiQ GPU search for K-quants, legacy blocks and IQ codebooks on real inputs.
+// OptiQ GPU search for the block formats of optiq-fmt.h (K, legacy, IQ, MXFP4, ternary) on real inputs.
 //
+// BEGIN mathematical exposition (OptiQ-RG-1.0, Section 3, copyright 2026 Ivan K).
 // For a row x with error e the output error on token t is D_t = c_t (A_t . e) + R_t, where A are the real inputs of the
 // slice, c_t a per token factor (router weight, shared expert gate, else 1) and R_t the error the other members of an
 // output group put on the same output (other experts, the shared expert). Per row:
@@ -24,6 +25,7 @@
 // slice is searched; what the other members put on the remaining tokens is constant, so for every row its largest
 // values and its sum of squares are taken once, the objective of a candidate reads only the T slice tokens, and the
 // full token set is read only by the rows whose error reaches the size of the output (the saddle point sums).
+// END mathematical exposition.
 //
 // Host side: device memory comes from the stream ordered pool (no synchronisation on free), every host thread has its
 // own default stream, cuBLAS handle and cached device state, so worker threads can drive several slices (and GPUs)
@@ -35,8 +37,8 @@
 // pull.cu, taps.cu (convolution of the rows), factor.cu (the factor of a row and a token after an activation; its activations are in factor.cuh), curvature.cu, util.cu. The kernels launched from another file are declared in kernels.cuh.
 
 #include "optiq-engine.h"
-#include "optiq-fmt.h"
-#include "optiq-tap-stack.h"
+#include "format/optiq-fmt.h"
+#include "geometry/optiq-tap-stack.h"
 
 #include <cublas_v2.h>
 #include <cuda_fp16.h>
@@ -54,8 +56,8 @@
 #include <vector>
 #include <memory>
 #include <functional>
-#include "optiq-cuda-memory.cuh"
-#include "optiq-progress.h"
+#include "memory/optiq-cuda-memory.cuh"
+#include "util/optiq-progress.h"
 #include <set>
 
 // Set by a call that failed for want of device memory (the retry in optiq_engine_run looks at it), and the share of the workspace
@@ -91,12 +93,12 @@ inline cudaError_t dalloc(T ** p, size_t bytes) {
             bytes > scope.limit - scope.external - scope.allocated) {
             fprintf(stderr, "optiq-engine: workspace budget exceeded (request %zu MiB, live %zu MiB, external %zu MiB, limit %zu MiB)\n",
                     bytes >> 20, (scope.allocated + scope.external) >> 20, scope.external >> 20, scope.limit >> 20);
-            if (getenv("OPTIQ_DEBUG_ALLOC")) for (const auto & e : scope.live) fprintf(stderr, "   live %zu MiB\n", e.bytes >> 20);
+            if (optiq_env_flag("OPTIQ_DEBUG_ALLOC")) for (const auto & e : scope.live) fprintf(stderr, "   live %zu MiB\n", e.bytes >> 20);
             return cudaErrorMemoryAllocation;
         }
     }
     const auto e = cudaMallocAsync((void **) p, bytes ? bytes : 1, cudaStreamPerThread);
-    if (getenv("OPTIQ_DEBUG_ALLOC") && bytes >= (size_t(16) << 20)) fprintf(stderr, "optiq-engine: alloc %zu MiB\n", bytes >> 20);
+    if (optiq_env_flag("OPTIQ_DEBUG_ALLOC") && bytes >= (size_t(16) << 20)) fprintf(stderr, "optiq-engine: alloc %zu MiB\n", bytes >> 20);
     if (e == cudaSuccess && oq_current_allocations) {
         int dev = 0; cudaGetDevice(&dev);
         try { oq_current_allocations->live.push_back({ *p, dev, bytes }); oq_current_allocations->allocated += bytes; }
@@ -323,5 +325,11 @@ inline size_t workspace_bytes(size_t reusable = 0, bool per_worker = true) {
 
 #define OQ_TAP_MAX 8
 #define OQ_TAP_CHUNK 2048
+
+// the block sizes of the kernels whose reductions are written for exactly one size: the kernel and its launch read the same constant
+#define OQ_RAY_NT 128          // k_pull_ray_masked: one slot per warp, OQ_RAY_NT / 32 of them
+#define OQ_RAY_STATS_NT 256    // k_pull_ray_stats: a tree over OQ_RAY_STATS_NT slots
+#define OQ_LW_NT 128           // k_lw_offdiag_energy: the stride of the threads and one slot per warp
+#define OQ_SB_MAX 32           // the widest sub-block of a format (16 or 32): k_sub_pairs and k_sub_pairs_t keep one in registers
 
 }  // namespace oqe

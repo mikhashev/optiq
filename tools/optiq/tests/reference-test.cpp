@@ -2,8 +2,8 @@
 // SPDX-License-Identifier: LicenseRef-OptiQ-Restricted-1.0
 // See the repository LICENSING.md for mathematical and third-party material.
 
-#include "../stage/optiq-reference.h"
-#include "../stage/optiq-residual.h"
+#include "../stage/capture/optiq-reference.h"
+#include "../stage/geometry/optiq-residual.h"
 #include <cmath>
 #include <cstdio>
 #include <stdexcept>
@@ -96,7 +96,30 @@ int main() {
         try { optiq_reference::append(incomplete, nullptr, v.data(), SIZE_MAX, 1, 1, sequential); }
         catch (const std::length_error &) { overflow = true; }
         check(overflow, "reference append overflow was not rejected");
-        puts("reference: FP32 input/stream deltas, delta-only storage, routed fallback, padded batches, HC scatter mismatch and least-squares optimum OK");
+        // A capture by groups of batches: the float rows of a group are paired with the vanilla ones and then compressed to bf16, and the next group pairs from
+        // where the compressed rows end. The distances and the compressed rows are those of the whole capture made at once, also for a padded quantized input
+        for (const int64_t qc : {int64_t(3), int64_t(4)}) {
+            const int64_t C = 3, rows = 9;
+            std::vector<float> qa(size_t(rows) * qc), va(size_t(rows) * C);
+            for (size_t i = 0; i < qa.size(); ++i) qa[i] = 1000.f + float((i * 37) % 101) * 0.37f;
+            for (int64_t r = 0; r < rows; ++r) for (int64_t k = 0; k < C; ++k) va[size_t(r * C + k)] = qa[size_t(r * qc + k)] - 0.01f * float(1 + (r * 5 + k) % 7);
+            optiq_dump wq, wv;
+            wq.C = qc; wv.C = C; wv.half = wv.delta_only = true;
+            wq.X.assign(qa.begin(), qa.end());
+            optiq_reference::append(wv, &wq, va.data(), 0, va.size(), va.size(), sequential);
+            optiq_dump gq, gv;
+            gq.C = qc; gv.C = C; gv.half = gv.delta_only = true;
+            for (const auto & group : { std::pair<int64_t, int64_t>{0, 4}, {4, 6}, {6, 9} }) {
+                gq.X.assign(qa.begin() + size_t(group.first * qc), qa.begin() + size_t(group.second * qc));
+                optiq_reference::append(gv, &gq, va.data() + size_t(group.first * C), size_t(group.first * C), size_t((group.second - group.first) * C), va.size(), sequential);
+                gq.compress_tail(sequential, qa.size());
+            }
+            check(gv.delta.size() == wv.delta.size(), "the groups of a capture paired a different number of values");
+            for (size_t i = 0; i < wv.delta.size(); ++i) check(gv.delta[i] == wv.delta[i], "the distance of a group differs from that of the whole capture");
+            check(gq.X.empty() && gq.x_base == qa.size() && gq.Xb.size() == qa.size(), "the groups were not all compressed to where the next one starts");
+            for (size_t i = 0; i < qa.size(); ++i) check(gq.Xb[i] == optiq_dump::narrow(qa[i]), "a compressed group is not the bf16 of its rows");
+        }
+        puts("reference: FP32 input/stream deltas, delta-only storage, routed fallback, padded batches, groups of batches, HC scatter mismatch and least-squares optimum OK");
         return 0;
     } catch (const std::exception & e) { std::fprintf(stderr, "FAIL: %s\n", e.what()); return 1; }
 }
