@@ -30,6 +30,7 @@ class optiq_capture_queue {
         cudaEvent_t done = nullptr;        // the copy to the host of a device snapshot has ended
         int done_device = -1;
         bool pending = false;
+        bool claimed = false;
     };
     struct accumulator { void * dev = nullptr; size_t bytes = 0; int device = -1; };
     std::array<slot, 2> slots;
@@ -103,8 +104,8 @@ public:
     // the pinned slots are charged to the RAM budget for as long as they are held, like the engine's staging tiles
     static void release(slot & s) {
         if (!s.host) return;
-        if (cudaFreeHost(s.host) == cudaSuccess) optiq_storage_detail::unclaim(s.capacity);
-        s.host = nullptr; s.capacity = 0;
+        if (cudaFreeHost(s.host) == cudaSuccess && s.claimed) optiq_storage_detail::unclaim(s.capacity);
+        s.host = nullptr; s.capacity = 0; s.claimed = false;
     }
     template<class Read, class Write> void snapshot(size_t bytes, Read && read, Write && write) {
         std::function<void(const void *)> task(std::forward<Write>(write));
@@ -204,13 +205,14 @@ private:
         try {
             if (bytes > s.capacity) {
                 release(s);
-                if (!optiq_storage_detail::claim_evicting(bytes))
+                const bool claimed = optiq_storage_detail::claim_evicting(bytes);
+                if (!claimed && bytes > (size_t(256) << 20))
                     throw std::runtime_error("capture pinned allocation: " + std::to_string(bytes >> 20) + " MiB over the RAM budget");
                 void * next = nullptr;
                 const auto rc = cudaHostAlloc(&next, bytes, cudaHostAllocPortable);
-                optiq_storage_detail::finish_claim(bytes, rc == cudaSuccess);
+                if (claimed) optiq_storage_detail::finish_claim(bytes, rc == cudaSuccess);
                 if (rc != cudaSuccess) throw std::runtime_error(std::string("capture pinned allocation: ") + cudaGetErrorString(rc));
-                s.host = next; s.capacity = bytes;
+                s.host = next; s.capacity = bytes; s.claimed = claimed;
             }
         } catch (...) {
             { std::lock_guard<std::mutex> lock(mutex); s.state = status::free; }
