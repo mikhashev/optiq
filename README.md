@@ -555,11 +555,12 @@ cmake --build build --config Release -j --target llama-quantize llama-imatrix ll
 ctest --test-dir build -C Release --output-on-failure
 ```
 
-Binaries land in `build\bin\Release\`. When spilling large activation buffers to disk, set `OPTIQ_OFFLOAD_DIR` to a drive with ample free space (by default OptiQ falls back to `TEMP`, which on Windows usually points to `C:`). Command-line paths (`-m`, `-f`, etc.) should be ASCII unless system-wide UTF-8 is enabled (Settings -> Time & language -> Language & region -> Administrative language settings -> "Beta: Use Unicode UTF-8 for worldwide language support"), matching `llama.cpp`'s `ggml_fopen`.
+Binaries land in `build\bin\Release\`. When spilling large activation buffers to disk, set `OPTIQ_OFFLOAD_DIR` to a drive with ample free space (by default OptiQ falls back to `TEMP`, which on Windows usually points to `C:`). Non-ASCII paths work on Windows 10 1903+: the tools embed `llama.cpp`'s UTF-8 manifest (`activeCodePage`). On older Windows keep paths ASCII.
 
 Known differences from Linux on Windows:
 - **RAM and residency accounting are slightly more conservative:** `process_rss()` uses `WorkingSetSize` (which includes DLL and CUDA pages, unlike Linux `RssAnon + RssShmem`), and `nonresident_bytes()` uses `QueryWorkingSetEx.Valid` (working-set membership rather than physical RAM residency, so standby pages count as nonresident).
 - **`trim_tail`:** `VirtualAlloc` RAM blocks (`>= 64 KiB`) decommit unused tail pages in place via `VirtualFree(..., MEM_DECOMMIT)`; file-backed mappings and `< 64 KiB` heap blocks leave their tail intact until destruction (so `legacy_q_backing` keeps its full allocation while the block is alive).
+- **Random sequence order across OSes:** `std::mt19937_64` is identical, but `std::shuffle` (`tools/optiq/layer/samples.cpp`) and `std::normal_distribution` (`tools/optiq/layer-sens/layer-sens.cpp`) differ between libstdc++ and MSVC STL. Full `optiq-layer` runs with random vocabulary sequences therefore draw different permutations under the same `--seed` on Windows vs Linux (producing normal sampling-variance differences in `.q` rows), whereas `optiq-stage` on the same captured activation dumps is bit-identical.
 - **Huge pages and glibc tuning:** `OPTIQ_HUGEPAGES` and `OPTIQ_MALLOC_TUNE` (`mallopt`/`malloc_trim`) are Linux-only.
 - **Empty environment values:** Win32 `setenv(name, "", 1)` unsets the variable via `_putenv_s`; OptiQ knobs treat empty and unset identically.
 
