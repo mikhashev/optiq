@@ -138,8 +138,27 @@ int main(int argc, char ** argv) {
         }
         setenv("OPTIQ_RAM_MB", disk ? "0" : pool ? "1024" : "4", 1);
         const auto descriptors = [] {
+#ifdef _WIN32
+            DWORD count = 0;
+            GetProcessHandleCount(GetCurrentProcess(), &count);
+            return static_cast<std::ptrdiff_t>(count);
+#else
             return std::distance(std::filesystem::directory_iterator("/proc/self/fd"), std::filesystem::directory_iterator{});
+#endif
         };
+#ifdef _WIN32
+        {
+            // GetProcessHandleCount counts all NT kernel handles (including threads), not just FDs.
+            // Start the copy pool and synchronize its workers before taking the baseline.
+            char z = 0;
+            optiq_copies().copy({{&z, &z, 1}});
+        }
+        // Win32 background runtime/loader handles can fluctuate by a few handles independent of FDs;
+        // 1500 live scratch mappings still catch any per-mapping handle leak immediately.
+        constexpr std::ptrdiff_t handle_slack = 16;
+#else
+        constexpr std::ptrdiff_t handle_slack = 2;
+#endif
         const auto before = descriptors();
         {
             optiq_buffer<float> a;
@@ -159,7 +178,7 @@ int main(int argc, char ** argv) {
             check(moved.size() == 2003 && moved[2002] == 6, "append corrupted data");
             std::vector<optiq_buffer<float>> streams;
             for (int i = 0; i < 1500; ++i) streams.emplace_back(128, float(i));
-            check(descriptors() <= before + 2, "scratch mappings leaked descriptors");
+            check(descriptors() <= before + handle_slack, "scratch mappings leaked descriptors");
             for (int i = 0; i < 1500; ++i) check(streams[i][127] == i, "stream data corrupted");
             try {
                 optiq_buffer<float> fail;
@@ -186,7 +205,21 @@ int main(int argc, char ** argv) {
         }
         optiq_storage_detail::trim_pool();
         check(optiq_storage_detail::ram_used() == 0, "RAM reservation leaked");
+#ifdef _WIN32
+        check(descriptors() <= before + handle_slack, "descriptor leaked after destruction");
+        {
+            const char * env = std::getenv("OPTIQ_OFFLOAD_DIR");
+            const auto dir = env && *env ? std::filesystem::path(env) : std::filesystem::temp_directory_path();
+            const std::string prefix = "optiq-" + std::to_string(GetCurrentProcessId()) + "-";
+            if (std::filesystem::exists(dir)) {
+                for (const auto & e : std::filesystem::directory_iterator(dir)) {
+                    check(e.path().filename().string().rfind(prefix, 0) != 0, "scratch file leaked after destruction");
+                }
+            }
+        }
+#else
         check(descriptors() == before, "descriptor leaked after destruction");
+#endif
         printf("storage %s: snapshots, growth, move, 1500 mappings, concurrent allocation, block reuse and cleanup OK\n", disk ? "disk" : pool ? "pool" : "RAM");
         return 0;
     } catch (const std::exception & e) { fprintf(stderr, "%s\n", e.what()); return 1; }

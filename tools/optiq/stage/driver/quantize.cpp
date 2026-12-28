@@ -4,6 +4,9 @@
 
 // The starts of the search made by ggml, the ternary start, and where the finished rows go.
 #include "internal.h"
+#ifdef _WIN32
+#include <io.h>
+#endif
 
 void emit(sink & k, const std::string & name, optiq_buffer<uint8_t> && q) {
     if (!k.dir.empty()) write_file(k.dir + "/" + name + ".q", q.data(), q.size());
@@ -98,7 +101,13 @@ void write_file(const std::string & path, const void * p, size_t n) {
     FILE * f = fopen(temporary.c_str(), "wb");
     if (!f) throw std::system_error(errno, std::generic_category(), temporary);
     try {
-        if (fwrite(p, 1, n, f) != n || fflush(f) || fsync(fileno(f)))
+        if (fwrite(p, 1, n, f) != n || fflush(f) ||
+#ifdef _WIN32
+            _commit(_fileno(f))
+#else
+            fsync(fileno(f))
+#endif
+        )
             throw std::system_error(errno ? errno : EIO, std::generic_category(), temporary);
         const int rc = fclose(f); f = nullptr;
         if (rc) throw std::system_error(errno, std::generic_category(), temporary);
