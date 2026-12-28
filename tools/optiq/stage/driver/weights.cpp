@@ -8,15 +8,16 @@
 // pread of a whole range on all threads
 bool read_par(const std::string & path, size_t off, void * dst, size_t n) {
 #ifdef _WIN32
+    const auto wpath = std::filesystem::u8path(path);
     if (n == 0) {
-        FILE * probe = fopen(path.c_str(), "rb");
+        FILE * probe = _wfopen(wpath.c_str(), L"rb");
         if (!probe) return false;
         fclose(probe);
         return true;
     }
     std::atomic<bool> ok{true};
     par_for((int64_t) n, [&](int64_t b, int64_t e) {
-        FILE * f = fopen(path.c_str(), "rb");
+        FILE * f = _wfopen(wpath.c_str(), L"rb");
         if (!f) { ok = false; return; }
         if (_fseeki64(f, (int64_t) (off + (size_t) b), SEEK_SET) != 0) { fclose(f); ok = false; return; }
         size_t done = 0;

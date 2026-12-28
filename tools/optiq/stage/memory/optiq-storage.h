@@ -133,7 +133,7 @@ inline size_t total() {
 #endif
 }
 // What this process holds: resident anonymous and shared memory (the pinned buffers of the driver are shared mappings). Read at most
-// every 100 ms.
+// every 100 ms. On Windows, WorkingSetSize also includes DLL and CUDA mappings (conservative vs Linux RssAnon + RssShmem).
 inline size_t process_rss() {
     const long long t = now_ms();
     if (t - rss_stamp().load() < 100) return rss_cached().load();
@@ -236,6 +236,8 @@ inline size_t page_size() {
 }
 // Count only pages not resident at the sample. Partial allocator pages are
 // conservatively charged in full; mincore / QueryWorkingSetEx do not touch the payload.
+// On Windows, QueryWorkingSetEx.Valid reports working-set membership rather than physical RAM
+// residency (standby pages count as nonresident), which is conservative relative to Linux mincore.
 inline size_t nonresident_bytes(void * p, size_t n) {
     const size_t page = page_size();
     const uintptr_t addr = reinterpret_cast<uintptr_t>(p);
@@ -493,7 +495,9 @@ struct block {
         if (pad >= bytes - keep) return;
         const size_t retained = keep + pad;
 #ifdef _WIN32
-        // Win32 cannot partially unmap a file view in place, and remapping would move p.
+        // Win32 cannot partially unmap a file view in place (remapping would move p), and sub-64 KiB
+        // blocks live on the CRT heap; both are no-ops so trimmed tails (e.g. legacy_q_backing) stay
+        // until ~block() releases the backing.
         if (mapped || !virtual_ram) return;
         const size_t discard = (bytes - retained) / page * page;
         if (!discard) return;
@@ -561,8 +565,13 @@ struct block {
             }
         }
         if (require_ram().load()) throw std::runtime_error("looped OptiQ: RAM budget exhausted; refusing scratch-file offload");
+#ifdef _WIN32
+        const wchar_t * env = _wgetenv(L"OPTIQ_OFFLOAD_DIR");
+        const auto dir = env && *env ? std::filesystem::path(env) : std::filesystem::temp_directory_path();
+#else
         const char * env = std::getenv("OPTIQ_OFFLOAD_DIR");
         const auto dir = env && *env ? std::filesystem::path(env) : std::filesystem::temp_directory_path();
+#endif
         std::filesystem::create_directories(dir);
 #ifdef _WIN32
         if (n > size_t(std::numeric_limits<LONGLONG>::max())) throw std::length_error("OptiQ scratch file too large");

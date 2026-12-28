@@ -543,6 +543,26 @@ Binaries land in `build/bin`: `llama-quantize`, `llama-imatrix`, `llama-perplexi
 downloaded at the build, and without it the server has the API only). Models are passed as files
 (`-hf` downloads are disabled).
 
+### Windows
+
+Native Windows builds are supported with Visual Studio 2022 (MSVC) and the CUDA Toolkit (verified with VS 2022 and CUDA 13.3):
+
+```powershell
+cmake -B build -G "Visual Studio 17 2022" -A x64 `
+  -DGGML_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=native `
+  -DLLAMA_OPTIQ_TESTS=ON -DLLAMA_CURL=OFF
+cmake --build build --config Release -j --target llama-quantize llama-imatrix llama-perplexity optiq-layer optiq-stage optiq-quality optiq-tests
+ctest --test-dir build -C Release --output-on-failure
+```
+
+Binaries land in `build\bin\Release\`. When spilling large activation buffers to disk, set `OPTIQ_OFFLOAD_DIR` to a drive with ample free space (by default OptiQ falls back to `TEMP`, which on Windows usually points to `C:`).
+
+Known differences from Linux on Windows:
+- **RAM and residency accounting are slightly more conservative:** `process_rss()` uses `WorkingSetSize` (which includes DLL and CUDA pages, unlike Linux `RssAnon + RssShmem`), and `nonresident_bytes()` uses `QueryWorkingSetEx.Valid` (working-set membership rather than physical RAM residency, so standby pages count as nonresident).
+- **`trim_tail`:** `VirtualAlloc` RAM blocks (`>= 64 KiB`) decommit unused tail pages in place via `VirtualFree(..., MEM_DECOMMIT)`; file-backed mappings and `< 64 KiB` heap blocks leave their tail intact until destruction (so `legacy_q_backing` keeps its full allocation while the block is alive).
+- **Huge pages and glibc tuning:** `OPTIQ_HUGEPAGES` and `OPTIQ_MALLOC_TUNE` (`mallopt`/`malloc_trim`) are Linux-only.
+- **Empty environment values:** Win32 `setenv(name, "", 1)` unsets the variable via `_putenv_s`; OptiQ knobs treat empty and unset identically.
+
 ### Step by step
 
 The whole way from nothing to a GGUF that is measured against the stock one. The example is LFM2.5-350M-Base (a small

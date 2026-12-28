@@ -148,13 +148,14 @@ int main(int argc, char ** argv) {
         };
 #ifdef _WIN32
         {
-            // GetProcessHandleCount counts all NT kernel handles (including threads), not just FDs.
-            // Start the copy pool and synchronize its workers before taking the baseline.
+            // GetProcessHandleCount counts all NT kernel handles (including threads and runtime/loader handles),
+            // not just file descriptors like /proc/self/fd. Warm up the copy pool before taking the baseline.
             char z = 0;
             optiq_copies().copy({{&z, &z, 1}});
         }
-        // Win32 background runtime/loader handles can fluctuate by a few handles independent of FDs;
-        // 1500 live scratch mappings still catch any per-mapping handle leak immediately.
+        // Background Win32 runtime/loader handles can fluctuate by a few handles independent of OptiQ,
+        // so strict == before is not reliable here; descriptor and scratch-file leaks are caught by the
+        // 1500 live scratch mappings check below and the exact zero-leftover optiq-<pid>-*.tmp check at cleanup.
         constexpr std::ptrdiff_t handle_slack = 16;
 #else
         constexpr std::ptrdiff_t handle_slack = 2;
@@ -208,7 +209,7 @@ int main(int argc, char ** argv) {
 #ifdef _WIN32
         check(descriptors() <= before + handle_slack, "descriptor leaked after destruction");
         {
-            const char * env = std::getenv("OPTIQ_OFFLOAD_DIR");
+            const wchar_t * env = _wgetenv(L"OPTIQ_OFFLOAD_DIR");
             const auto dir = env && *env ? std::filesystem::path(env) : std::filesystem::temp_directory_path();
             const std::string prefix = "optiq-" + std::to_string(GetCurrentProcessId()) + "-";
             if (std::filesystem::exists(dir)) {
