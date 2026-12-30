@@ -227,8 +227,10 @@ inline void report(const char * file, int line) {
     }
     // The error state of the context, not cleared.
     const cudaError_t pending = cudaPeekAtLastError();
-    int device = 0;
-    cudaGetDevice(&device);
+    // -1 when CUDA cannot say: the report then says "device -1" rather than
+    // naming device 0, and NVML falls back to the only device if there is one.
+    int device = -1;
+    if (cudaGetDevice(&device) != cudaSuccess) device = -1;
     void * handle = nvml_handle(device);
     char mem[96];
     size_t free = 0, total = 0;
