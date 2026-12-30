@@ -95,8 +95,8 @@ inline bool oq_cublas_short_of_memory(cublasStatus_t s) {
             oq_cublas_short_of_memory(s_)) {                                   \
             oq_oom = true;                                                     \
         }                                                                      \
-        fprintf(stderr, "optiq-engine %s:%d cublas %d\n", __FILE__,            \
-                __LINE__, (int) s_);                                           \
+        fprintf(stderr, "optiq-engine %s:%d cublas %d %s\n", __FILE__,         \
+                __LINE__, (int) s_, cublasGetStatusName(s_));                  \
         oq_device_report::report(__FILE__, __LINE__);                          \
         return -1;                                                             \
     }                                                                          \
