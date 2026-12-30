@@ -18,7 +18,11 @@
 #include <map>
 #include <mutex>
 #include <set>
+#include <string>
 #include <vector>
+#ifndef _WIN32
+#include <dlfcn.h>
+#endif
 #include "optiq-copy.h"
 #include "../util/optiq-env.h"
 #include "optiq-storage.h"
@@ -54,6 +58,113 @@ struct oq_cuda_allocations {
         oq_current_allocations = previous;
     }
 };
+
+// What was on the device when a CUDA or cuBLAS call of the engine failed: free and total memory of the device, the workspace of the
+// engine, its memory pool, the memory of the process on the host, and the other processes on the device as the driver lists them
+// (NVML, loaded at run time; under Windows WDDM the driver gives no per-process figure, only the processes). At most one report a
+// second: a failure is often followed by a cascade of failing frees.
+namespace oq_device_report {
+struct nvml_proc { unsigned int pid; unsigned long long used; unsigned int gi, ci; };   // nvmlProcessInfo_t of the _v3 calls
+struct nvml_api {
+    using init_t = int (*)();
+    using handle_t = int (*)(const char *, void **);
+    using procs_t = int (*)(void *, unsigned int *, nvml_proc *);
+    handle_t by_bus = nullptr;
+    procs_t compute = nullptr, graphics = nullptr;
+    bool ok = false;
+    nvml_api() {
+#ifdef _WIN32
+        HMODULE lib = LoadLibraryA("nvml.dll");
+        auto sym = [&](const char * s) { return lib ? (void *) GetProcAddress(lib, s) : nullptr; };
+#else
+        void * lib = dlopen("libnvidia-ml.so.1", RTLD_NOW | RTLD_LOCAL);
+        auto sym = [&](const char * s) { return lib ? dlsym(lib, s) : nullptr; };
+#endif
+        const auto init = (init_t) sym("nvmlInit_v2");
+        by_bus   = (handle_t) sym("nvmlDeviceGetHandleByPciBusId_v2");
+        compute  = (procs_t)  sym("nvmlDeviceGetComputeRunningProcesses_v3");
+        graphics = (procs_t)  sym("nvmlDeviceGetGraphicsRunningProcesses_v3");
+        ok = init && by_bus && compute && graphics && init() == 0;
+    }
+};
+inline const char * base_name(const char * path) {
+    const char * base = path;
+    for (const char * c = path; *c; ++c) if (*c == '/' || *c == '\\') base = c + 1;
+    return base;
+}
+inline std::string process_name(unsigned int pid) {
+#ifdef _WIN32
+    char path[MAX_PATH] = {};
+    DWORD size = MAX_PATH;
+    HANDLE h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+    const bool got = h && QueryFullProcessImageNameA(h, 0, path, &size);
+    if (h) CloseHandle(h);
+    if (!got) return "?";
+    return base_name(path);
+#else
+    char file[64], name[64] = {};
+    std::snprintf(file, sizeof(file), "/proc/%u/comm", pid);
+    FILE * f = std::fopen(file, "r");
+    if (!f) return "?";
+    if (!std::fgets(name, sizeof(name), f)) name[0] = 0;
+    std::fclose(f);
+    name[std::strcspn(name, "\n")] = 0;
+    return name[0] ? name : "?";
+#endif
+}
+// "name/pid MiB" for every process the driver lists on the device (n/a: no figure, as under WDDM)
+inline std::string processes(int device) {
+    static nvml_api api;
+    char bus[32] = {};
+    void * handle = nullptr;
+    if (!api.ok || cudaDeviceGetPCIBusId(bus, sizeof(bus), device) != cudaSuccess || api.by_bus(bus, &handle) != 0)
+        return "not available (no NVML)";
+    std::map<unsigned int, unsigned long long> seen;            // a process can be listed as compute and as graphics
+    for (auto list : { api.compute, api.graphics }) {
+        std::vector<nvml_proc> procs(64);
+        unsigned int count = (unsigned int) procs.size();
+        if (list(handle, &count, procs.data()) != 0) continue;
+        for (unsigned int i = 0; i < count && i < procs.size(); ++i) {
+            auto & used = seen.emplace(procs[i].pid, procs[i].used).first->second;
+            if (procs[i].used != ~0ull && (used == ~0ull || procs[i].used > used)) used = procs[i].used;
+        }
+    }
+    std::string out;
+    for (const auto & [pid, used] : seen) {
+        char buf[160];
+        if (used == ~0ull) std::snprintf(buf, sizeof(buf), "%s%s/%u n/a", out.empty() ? "" : ", ", process_name(pid).c_str(), pid);
+        else std::snprintf(buf, sizeof(buf), "%s%s/%u %llu MiB", out.empty() ? "" : ", ", process_name(pid).c_str(), pid, used >> 20);
+        out += buf;
+    }
+    return out.empty() ? "none listed" : out;
+}
+inline void report(const char * file, int line) {
+    static std::atomic<long long> last{0};
+    const long long now = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+    long long prev = last.load();
+    if (now - prev < 1000 || !last.compare_exchange_strong(prev, now)) return;
+    int device = 0; cudaGetDevice(&device);
+    size_t free = 0, total = 0;
+    const bool info = cudaMemGetInfo(&free, &total) == cudaSuccess;
+    uint64_t reserved = 0, used = 0;
+    cudaMemPool_t pool;
+    if (cudaDeviceGetDefaultMemPool(&pool, device) == cudaSuccess) {
+        cudaMemPoolGetAttribute(pool, cudaMemPoolAttrReservedMemCurrent, &reserved);
+        cudaMemPoolGetAttribute(pool, cudaMemPoolAttrUsedMemCurrent, &used);
+    }
+    const char * base = base_name(file);
+    char ws[128] = "no workspace scope";
+    if (const auto * s = oq_current_allocations)
+        std::snprintf(ws, sizeof(ws), "workspace live %zu + external %zu of limit %zu MiB", s->allocated >> 20, s->external >> 20,
+                      s->limit == SIZE_MAX ? size_t(0) : s->limit >> 20);
+    if (info) fprintf(stderr, "optiq-engine: at %s:%d device %d free %zu of %zu MiB, %s, pool reserved %llu used %llu MiB\n",
+                      base, line, device, free >> 20, total >> 20, ws,
+                      (unsigned long long) (reserved >> 20), (unsigned long long) (used >> 20));
+    else fprintf(stderr, "optiq-engine: at %s:%d device %d memory query failed, %s\n", base, line, device, ws);
+    fprintf(stderr, "optiq-engine: %s\n", optiq_mem::report().c_str());
+    fprintf(stderr, "optiq-engine: processes on device %d: %s\n", device, processes(device).c_str());
+}
+} // namespace oq_device_report
 
 static size_t oq_env_mb(const char * key, size_t fallback) {
     const char * s = std::getenv(key);

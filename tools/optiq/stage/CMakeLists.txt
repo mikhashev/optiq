@@ -23,6 +23,7 @@ if (GGML_CUDA)
         target_compile_options(optiq-engine PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:-static-global-template-stub=false>)
     endif()
     target_link_libraries(optiq-engine PUBLIC CUDA::cudart CUDA::cublas)
+    target_link_libraries(optiq-engine PRIVATE ${CMAKE_DL_LIBS})                     # dlopen of NVML for the failure report
 
     # the stage driver (the code behind optiq_run_stage_buffered), one file per topic; driver/stage.cpp also holds the tool's main
     set(OPTIQ_DRIVER_SOURCES
