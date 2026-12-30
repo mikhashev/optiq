@@ -561,7 +561,15 @@ struct block {
                     p = nullptr; finish_claim(n, false); throw;
                 }
                 if (p) return;
-                throw std::bad_alloc();
+                // The budget let the buffer in, but the system refused the
+                // memory: on Windows, the commit limit, which the budget
+                // does not read. Go on to the scratch file, as for a buffer
+                // the budget refused.
+                if (require_ram().load())
+                    throw std::runtime_error(
+                        "looped OptiQ: the system refused " +
+                        std::to_string(n) + " bytes of RAM within the "
+                        "budget; refusing scratch-file offload");
             }
         }
         if (require_ram().load()) throw std::runtime_error("looped OptiQ: RAM budget exhausted; refusing scratch-file offload");
