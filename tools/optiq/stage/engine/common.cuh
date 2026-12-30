@@ -70,13 +70,14 @@ inline thread_local bool   oq_group_touched = false;   // a member of an output 
 // With less than 1 GiB free on the device such a status is taken for want of
 // memory, so that optiq_engine_run tries again with a smaller workspace.
 inline bool oq_cublas_short_of_memory(cublasStatus_t s) {
+    constexpr size_t kShortOfMemoryBytes = size_t(1) << 30;
     if (s != CUBLAS_STATUS_INTERNAL_ERROR &&
         s != CUBLAS_STATUS_EXECUTION_FAILED) {
         return false;
     }
     size_t free = 0, total = 0;
     return cudaMemGetInfo(&free, &total) == cudaSuccess &&
-           free < (size_t(1) << 30);
+           free < kShortOfMemoryBytes;
 }
 #define CK(x) do {                                                             \
     cudaError_t e_ = (x);                                                      \

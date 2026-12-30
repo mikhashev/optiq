@@ -169,16 +169,20 @@ inline std::string process_name(unsigned int pid) {
 // Returns "name/pid MiB" for every process the driver lists on the device
 // (n/a: no figure, as under WDDM).
 inline std::string processes(void * handle) {
+    constexpr int kNvmlInsufficientSize = 7;  // NVML_ERROR_INSUFFICIENT_SIZE
+    constexpr size_t kFirstListSize = 64;
+    // Room for processes that start between the two calls.
+    constexpr unsigned int kListSlack = 16;
     if (!handle) return "not available (no NVML)";
     auto & api = nvml();
     // A process can be listed as compute and as graphics.
     std::map<unsigned int, unsigned long long> seen;
     for (auto list : { api.compute, api.graphics }) {
-        std::vector<nvml_proc> procs(64);
+        std::vector<nvml_proc> procs(kFirstListSize);
         unsigned int count = (unsigned int) procs.size();
         int rc = list(handle, &count, procs.data());
-        if (rc == 7) {  // NVML_ERROR_INSUFFICIENT_SIZE
-            procs.resize(count + 16);
+        if (rc == kNvmlInsufficientSize) {
+            procs.resize(count + kListSlack);
             count = (unsigned int) procs.size();
             rc = list(handle, &count, procs.data());
         }
@@ -211,12 +215,14 @@ inline std::string processes(void * handle) {
 // Prints to stderr what was on the device and the host when the call at
 // `file`:`line` failed. Prints nothing within a second of the last report.
 inline void report(const char * file, int line) {
+    constexpr long long kMinIntervalMs = 1000;
     static std::atomic<long long> last{LLONG_MIN / 2};
     const long long now =
         std::chrono::duration_cast<std::chrono::milliseconds>(
             std::chrono::steady_clock::now().time_since_epoch()).count();
     long long prev = last.load();
-    if (now - prev < 1000 || !last.compare_exchange_strong(prev, now)) {
+    if (now - prev < kMinIntervalMs ||
+        !last.compare_exchange_strong(prev, now)) {
         return;
     }
     // The error state of the context, not cleared.
