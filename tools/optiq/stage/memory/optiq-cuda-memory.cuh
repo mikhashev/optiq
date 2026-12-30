@@ -65,12 +65,19 @@ struct oq_cuda_allocations {
 // second: a failure is often followed by a cascade of failing frees.
 namespace oq_device_report {
 struct nvml_proc { unsigned int pid; unsigned long long used; unsigned int gi, ci; };   // nvmlProcessInfo_t of the _v3 calls
+struct nvml_memory { unsigned long long total, free, used; };                            // nvmlMemory_t
 struct nvml_api {
     using init_t = int (*)();
-    using handle_t = int (*)(const char *, void **);
+    using by_bus_t = int (*)(const char *, void **);
+    using by_index_t = int (*)(unsigned int, void **);
+    using count_t = int (*)(unsigned int *);
     using procs_t = int (*)(void *, unsigned int *, nvml_proc *);
-    handle_t by_bus = nullptr;
+    using memory_t = int (*)(void *, nvml_memory *);
+    by_bus_t by_bus = nullptr;
+    by_index_t by_index = nullptr;
+    count_t count = nullptr;
     procs_t compute = nullptr, graphics = nullptr;
+    memory_t memory = nullptr;
     bool ok = false;
     nvml_api() {
 #ifdef _WIN32
@@ -81,12 +88,28 @@ struct nvml_api {
         auto sym = [&](const char * s) { return lib ? dlsym(lib, s) : nullptr; };
 #endif
         const auto init = (init_t) sym("nvmlInit_v2");
-        by_bus   = (handle_t) sym("nvmlDeviceGetHandleByPciBusId_v2");
-        compute  = (procs_t)  sym("nvmlDeviceGetComputeRunningProcesses_v3");
-        graphics = (procs_t)  sym("nvmlDeviceGetGraphicsRunningProcesses_v3");
-        ok = init && by_bus && compute && graphics && init() == 0;
+        by_bus   = (by_bus_t)   sym("nvmlDeviceGetHandleByPciBusId_v2");
+        by_index = (by_index_t) sym("nvmlDeviceGetHandleByIndex_v2");
+        count    = (count_t)    sym("nvmlDeviceGetCount_v2");
+        compute  = (procs_t)    sym("nvmlDeviceGetComputeRunningProcesses_v3");
+        graphics = (procs_t)    sym("nvmlDeviceGetGraphicsRunningProcesses_v3");
+        memory   = (memory_t)   sym("nvmlDeviceGetMemoryInfo");
+        ok = init && by_bus && by_index && count && compute && graphics && memory && init() == 0;
     }
 };
+inline nvml_api & nvml() { static nvml_api api; return api; }
+// The NVML handle of a CUDA device: by its PCI bus id, or, when CUDA can no longer answer (a broken context) and there is one
+// device, that one.
+inline void * nvml_handle(int device) {
+    auto & api = nvml();
+    if (!api.ok) return nullptr;
+    char bus[32] = {};
+    void * handle = nullptr;
+    if (cudaDeviceGetPCIBusId(bus, sizeof(bus), device) == cudaSuccess && api.by_bus(bus, &handle) == 0) return handle;
+    unsigned int n = 0;
+    if (api.count(&n) == 0 && n == 1 && api.by_index(0, &handle) == 0) return handle;
+    return nullptr;
+}
 inline const char * base_name(const char * path) {
     const char * base = path;
     for (const char * c = path; *c; ++c) if (*c == '/' || *c == '\\') base = c + 1;
@@ -113,17 +136,16 @@ inline std::string process_name(unsigned int pid) {
 #endif
 }
 // "name/pid MiB" for every process the driver lists on the device (n/a: no figure, as under WDDM)
-inline std::string processes(int device) {
-    static nvml_api api;
-    char bus[32] = {};
-    void * handle = nullptr;
-    if (!api.ok || cudaDeviceGetPCIBusId(bus, sizeof(bus), device) != cudaSuccess || api.by_bus(bus, &handle) != 0)
-        return "not available (no NVML)";
+inline std::string processes(void * handle) {
+    if (!handle) return "not available (no NVML)";
+    auto & api = nvml();
     std::map<unsigned int, unsigned long long> seen;            // a process can be listed as compute and as graphics
     for (auto list : { api.compute, api.graphics }) {
         std::vector<nvml_proc> procs(64);
         unsigned int count = (unsigned int) procs.size();
-        if (list(handle, &count, procs.data()) != 0) continue;
+        int rc = list(handle, &count, procs.data());
+        if (rc == 7) { procs.resize(count + 16); count = (unsigned int) procs.size(); rc = list(handle, &count, procs.data()); }   // NVML_ERROR_INSUFFICIENT_SIZE
+        if (rc != 0) continue;
         for (unsigned int i = 0; i < count && i < procs.size(); ++i) {
             auto & used = seen.emplace(procs[i].pid, procs[i].used).first->second;
             if (procs[i].used != ~0ull && (used == ~0ull || procs[i].used > used)) used = procs[i].used;
@@ -139,30 +161,35 @@ inline std::string processes(int device) {
     return out.empty() ? "none listed" : out;
 }
 inline void report(const char * file, int line) {
-    static std::atomic<long long> last{0};
+    static std::atomic<long long> last{LLONG_MIN / 2};
     const long long now = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
     long long prev = last.load();
     if (now - prev < 1000 || !last.compare_exchange_strong(prev, now)) return;
+    const cudaError_t pending = cudaPeekAtLastError();          // the error state of the context, not cleared
     int device = 0; cudaGetDevice(&device);
+    void * handle = nvml_handle(device);
+    char mem[96];
     size_t free = 0, total = 0;
-    const bool info = cudaMemGetInfo(&free, &total) == cudaSuccess;
+    nvml_memory nm{};
+    if (cudaMemGetInfo(&free, &total) == cudaSuccess) std::snprintf(mem, sizeof(mem), "free %zu of %zu MiB", free >> 20, total >> 20);
+    else if (handle && nvml().memory(handle, &nm) == 0) std::snprintf(mem, sizeof(mem), "free %llu of %llu MiB (NVML)", nm.free >> 20, nm.total >> 20);
+    else std::snprintf(mem, sizeof(mem), "memory query failed");
     uint64_t reserved = 0, used = 0;
     cudaMemPool_t pool;
     if (cudaDeviceGetDefaultMemPool(&pool, device) == cudaSuccess) {
         cudaMemPoolGetAttribute(pool, cudaMemPoolAttrReservedMemCurrent, &reserved);
         cudaMemPoolGetAttribute(pool, cudaMemPoolAttrUsedMemCurrent, &used);
     }
-    const char * base = base_name(file);
     char ws[128] = "no workspace scope";
     if (const auto * s = oq_current_allocations)
         std::snprintf(ws, sizeof(ws), "workspace live %zu + external %zu of limit %zu MiB", s->allocated >> 20, s->external >> 20,
                       s->limit == SIZE_MAX ? size_t(0) : s->limit >> 20);
-    if (info) fprintf(stderr, "optiq-engine: at %s:%d device %d free %zu of %zu MiB, %s, pool reserved %llu used %llu MiB\n",
-                      base, line, device, free >> 20, total >> 20, ws,
-                      (unsigned long long) (reserved >> 20), (unsigned long long) (used >> 20));
-    else fprintf(stderr, "optiq-engine: at %s:%d device %d memory query failed, %s\n", base, line, device, ws);
+    fprintf(stderr, "optiq-engine: at %s:%d device %d %s, %s, pool reserved %llu used %llu MiB, CUDA error state %s\n",
+            base_name(file), line, device, mem, ws, (unsigned long long) (reserved >> 20), (unsigned long long) (used >> 20),
+            cudaGetErrorName(pending));
+    optiq_mem::invalidate();                                     // the host figures as they are now, not from the 100 ms cache
     fprintf(stderr, "optiq-engine: %s\n", optiq_mem::report().c_str());
-    fprintf(stderr, "optiq-engine: processes on device %d: %s\n", device, processes(device).c_str());
+    fprintf(stderr, "optiq-engine: processes on device %d: %s\n", device, processes(handle).c_str());
 }
 } // namespace oq_device_report
 
