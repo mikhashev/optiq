@@ -65,15 +65,42 @@
 inline thread_local bool   oq_oom = false;
 inline thread_local double oq_vram_scale = 1.0;
 inline thread_local bool   oq_group_touched = false;   // a member of an output group has put its error into the group: it is not repeated
-// cuBLAS reports a failed internal allocation as an internal error or a failed execution, not always as ALLOC_FAILED: with less
-// than 1 GiB free on the device such a status is taken for want of memory, so that optiq_engine_run tries again with a smaller workspace.
+// cuBLAS does not always report a failed internal allocation as
+// ALLOC_FAILED: it can come back as an internal error or a failed execution.
+// With less than 1 GiB free on the device such a status is taken for want of
+// memory, so that optiq_engine_run tries again with a smaller workspace.
 inline bool oq_cublas_short_of_memory(cublasStatus_t s) {
-    if (s != CUBLAS_STATUS_INTERNAL_ERROR && s != CUBLAS_STATUS_EXECUTION_FAILED) return false;
+    if (s != CUBLAS_STATUS_INTERNAL_ERROR &&
+        s != CUBLAS_STATUS_EXECUTION_FAILED) {
+        return false;
+    }
     size_t free = 0, total = 0;
-    return cudaMemGetInfo(&free, &total) == cudaSuccess && free < (size_t(1) << 30);
+    return cudaMemGetInfo(&free, &total) == cudaSuccess &&
+           free < (size_t(1) << 30);
 }
-#define CK(x) do { cudaError_t e_ = (x); if (e_ != cudaSuccess) { if (e_ == cudaErrorMemoryAllocation) oq_oom = true; fprintf(stderr, "optiq-engine %s:%d %s\n", __FILE__, __LINE__, cudaGetErrorString(e_)); oq_device_report::report(__FILE__, __LINE__); return -1; } } while (0)
-#define CB(x) do { cublasStatus_t s_ = (x); if (s_ != CUBLAS_STATUS_SUCCESS) { if (s_ == CUBLAS_STATUS_ALLOC_FAILED || oq_cublas_short_of_memory(s_)) oq_oom = true; fprintf(stderr, "optiq-engine %s:%d cublas %d\n", __FILE__, __LINE__, (int) s_); oq_device_report::report(__FILE__, __LINE__); return -1; } } while (0)
+#define CK(x) do {                                                             \
+    cudaError_t e_ = (x);                                                      \
+    if (e_ != cudaSuccess) {                                                   \
+        if (e_ == cudaErrorMemoryAllocation) oq_oom = true;                    \
+        fprintf(stderr, "optiq-engine %s:%d %s\n", __FILE__, __LINE__,         \
+                cudaGetErrorString(e_));                                       \
+        oq_device_report::report(__FILE__, __LINE__);                          \
+        return -1;                                                             \
+    }                                                                          \
+} while (0)
+#define CB(x) do {                                                             \
+    cublasStatus_t s_ = (x);                                                   \
+    if (s_ != CUBLAS_STATUS_SUCCESS) {                                         \
+        if (s_ == CUBLAS_STATUS_ALLOC_FAILED ||                                \
+            oq_cublas_short_of_memory(s_)) {                                   \
+            oq_oom = true;                                                     \
+        }                                                                      \
+        fprintf(stderr, "optiq-engine %s:%d cublas %d\n", __FILE__,            \
+                __LINE__, (int) s_);                                           \
+        oq_device_report::report(__FILE__, __LINE__);                          \
+        return -1;                                                             \
+    }                                                                          \
+} while (0)
 #define DA(p, bytes) CK(dalloc(&(p), (size_t) (bytes)))
 
 struct optiq_group {

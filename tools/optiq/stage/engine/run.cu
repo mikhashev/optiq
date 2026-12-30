@@ -485,9 +485,14 @@ static int engine_run_once(const optiq_slice * sl, void * blocks, optiq_report *
     if (optiq_log::full()) {
         size_t dev_free = 0, dev_total = 0;
         cudaMemGetInfo(&dev_free, &dev_total);
-        fprintf(stderr, "optiq-engine: %s A, tile %lld tokens, D rows %lld/%lld (%zu MiB), A scans/eval %lld, budget %zu MiB, device free %zu of %zu MiB\n",
-            streamed ? "double-buffered" : "resident", (long long) TC, (long long) RC, (long long) R, (size_t(RC) * T * 4) >> 20,
-            (long long) (streamed ? (R + RC - 1) / RC : 0), budget >> 20, dev_free >> 20, dev_total >> 20);
+        fprintf(stderr,
+                "optiq-engine: %s A, tile %lld tokens, D rows %lld/%lld "
+                "(%zu MiB), A scans/eval %lld, budget %zu MiB, "
+                "device free %zu of %zu MiB\n",
+                streamed ? "double-buffered" : "resident", (long long) TC,
+                (long long) RC, (long long) R, (size_t(RC) * T * 4) >> 20,
+                (long long) (streamed ? (R + RC - 1) / RC : 0),
+                budget >> 20, dev_free >> 20, dev_total >> 20);
     }
     // The factor of the rows after the activation (optiq_factor), made once for all the rows, half precision [R][T]: kappa at the vanilla input, so the
     // pre-activations are W A' - W Ad', of the slice and (a gated pair) of its sibling. The up of a pair reads only the gate.
